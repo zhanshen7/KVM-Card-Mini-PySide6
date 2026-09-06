@@ -1,7 +1,14 @@
-[CmdletBinding()]
 param(
     [ValidateRange(1, 256)]
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount),
+
+    [Alias("T")]
+    [ValidateSet("all", "host", "remote")]
+    [string]$Target = "all",
+
+    [Alias("D")]
+    [switch]$Debug,
+
     [switch]$Clean
 )
 
@@ -37,6 +44,15 @@ function Invoke-Nuitka {
 
 Write-BuildOutput "Build started"
 $locationPushed = $false
+$buildHost = $Target -in @("all", "host")
+$buildRemote = $Target -in @("all", "remote")
+$debugBuild = $Debug.IsPresent
+$compileMode = if ($debugBuild) { "--mode=standalone" } else { "--mode=onefile" }
+$consoleMode = if ($debugBuild) {
+    "--windows-console-mode=force"
+} else {
+    "--windows-console-mode=disable"
+}
 
 try {
     Write-BuildOutput "Checking Python environment"
@@ -65,9 +81,9 @@ try {
     Push-Location $clientRoot
     $locationPushed = $true
     $nuitkaArgs = @(
-        "--windows-console-mode=disable"
+        $consoleMode
         "--show-progress"
-        "--standalone"
+        $compileMode
         "--enable-plugin=pyside6"
         "--experimental=force-dependencies-pefile"
         "--assume-yes-for-downloads"
@@ -81,8 +97,10 @@ try {
         "--include-data-files=trans_cn.qm=trans_cn.qm"
         "--include-data-files=qtbase_cn.qm=qtbase_cn.qm"
         "--include-qt-plugins=multimedia"
+        "--include-qt-plugins=imageformats"
+        "--no-prefer-source-code"
+        "--include-module=av.utils"
         "--noinclude-qt-plugins=iconengines"
-        "--onefile"
         "--noinclude-qt-translations"
         "--noinclude-dlls=libQt6Charts*"
         "--noinclude-dlls=libQt6Quick3D*"
@@ -92,23 +110,86 @@ try {
         "--noinclude-dlls=qt6web*"
         "--noinclude-dlls=qt6pdf*"
     )
+    if ($debugBuild) {
+        $nuitkaArgs += "--lto=no"
+    }
     if ($Clean) {
         $nuitkaArgs += "--remove-output"
     }
 
-    $nuitkaExitCode = Invoke-Nuitka $nuitkaArgs
+    if ($buildHost) {
+        $nuitkaExitCode = Invoke-Nuitka $nuitkaArgs
 
-    if ($nuitkaExitCode -ne 0) {
-        throw "Nuitka build failed with exit code $nuitkaExitCode"
+        if ($nuitkaExitCode -ne 0) {
+            throw "Nuitka build failed with exit code $nuitkaExitCode"
+        }
+
+        if ($debugBuild) {
+            $debugFile = Join-Path $outputDir "Mini-KVM.dist\Mini-KVM.exe"
+            Write-BuildOutput "Debug Host build succeeded: $debugFile"
+        } else {
+            New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+            $releaseFile = Join-Path $releaseDir "Mini-KVM-Host.exe"
+            if (Test-Path -LiteralPath $releaseFile) {
+                Remove-Item -LiteralPath $releaseFile -Force
+            }
+            Move-Item -LiteralPath (Join-Path $outputDir "Mini-KVM.exe") -Destination $releaseFile
+            Write-BuildOutput "Build succeeded: $releaseFile"
+        }
     }
 
-    New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
-    $releaseFile = Join-Path $releaseDir "Mini-KVM.exe"
-    if (Test-Path -LiteralPath $releaseFile) {
-        Remove-Item -LiteralPath $releaseFile -Force
+    $remoteNuitkaArgs = @(
+        $consoleMode
+        "--show-progress"
+        $compileMode
+        "--enable-plugin=pyside6"
+        "--assume-yes-for-downloads"
+        "--output-dir=$outputDir"
+        "--windows-icon-from-ico=$iconFile"
+        "--jobs=$Jobs"
+        ".\Mini-KVM-Remote.py"
+        "--include-data-dir=.\icons=icons"
+        "--include-data-dir=.\Data=Data"
+        "--include-data-files=$($hookExtension.FullName)=$($hookExtension.Name)"
+        "--include-data-files=trans_cn.qm=trans_cn.qm"
+        "--include-data-files=qtbase_cn.qm=qtbase_cn.qm"
+        "--include-qt-plugins=imageformats"
+        "--include-qt-plugins=multimedia"
+        "--no-prefer-source-code"
+        "--include-module=av.utils"
+        "--noinclude-qt-plugins=iconengines"
+        "--noinclude-qt-translations"
+        "--noinclude-dlls=libQt6Charts*"
+        "--noinclude-dlls=libQt6Quick3D*"
+        "--noinclude-dlls=libQt6Sensors*"
+        "--noinclude-dlls=libQt6Test*"
+        "--noinclude-dlls=qt6web*"
+        "--noinclude-dlls=qt6pdf*"
+    )
+    if ($debugBuild) {
+        $remoteNuitkaArgs += "--lto=no"
     }
-    Move-Item -LiteralPath (Join-Path $outputDir "Mini-KVM.exe") -Destination $releaseFile
-    Write-BuildOutput "Build succeeded: $releaseFile"
+    if ($Clean) {
+        $remoteNuitkaArgs += "--remove-output"
+    }
+    if ($buildRemote) {
+        $remoteNuitkaExitCode = Invoke-Nuitka $remoteNuitkaArgs
+        if ($remoteNuitkaExitCode -ne 0) {
+            throw "Remote client build failed with exit code $remoteNuitkaExitCode"
+        }
+        if ($debugBuild) {
+            $debugRemoteFile = Join-Path $outputDir "Mini-KVM-Remote.dist\Mini-KVM-Remote.exe"
+            Write-BuildOutput "Debug Remote build succeeded: $debugRemoteFile"
+        } else {
+            New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+            $remoteReleaseFile = Join-Path $releaseDir "Mini-KVM-Remote.exe"
+            if (Test-Path -LiteralPath $remoteReleaseFile) {
+                Remove-Item -LiteralPath $remoteReleaseFile -Force
+            }
+            Move-Item -LiteralPath (Join-Path $outputDir "Mini-KVM-Remote.exe") -Destination $remoteReleaseFile
+            Write-BuildOutput "Build succeeded: $remoteReleaseFile"
+        }
+    }
 }
 catch {
     Write-BuildOutput "ERROR: $($_.Exception.Message)"

@@ -61,3 +61,4 @@ compiler.bat
 Client/compiler.bat
 webclient
 config.*
+remote-client.yaml

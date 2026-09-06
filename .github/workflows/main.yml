@@ -23,7 +23,11 @@ jobs:
       - name: Install Dependencies
         run: pip install -r Client/requirements.txt
 
-      - uses: Nuitka/Nuitka-Action@v1.3
+      - name: Run protocol tests
+        run: python -m unittest discover -s Client/tests -t Client -v
+
+      - name: Build Host
+        uses: Nuitka/Nuitka-Action@v1.3
         with:
           working-directory: ./Client
           script-name: ./Mini-KVM.py
@@ -37,7 +41,24 @@ jobs:
           include-data-files: |
             ./trans_cn.qm=trans_cn.qm
             ./qtbase_cn.qm=qtbase_cn.qm
-          include-qt-plugins: multimedia
+          include-qt-plugins: multimedia,imageformats
+
+      - name: Build Remote Client
+        uses: Nuitka/Nuitka-Action@v1.3
+        with:
+          working-directory: ./Client
+          script-name: ./Mini-KVM-Remote.py
+          mode: app
+          enable-plugins: pyside6
+          windows-console-mode: disable
+          windows-icon-from-ico: ./icons/icon.ico
+          include-data-dir: |
+            ./icons=icons
+            ./Data=data
+          include-data-files: |
+            ./trans_cn.qm=trans_cn.qm
+            ./qtbase_cn.qm=qtbase_cn.qm
+          include-qt-plugins: imageformats
 
       - name: "Upload Artifacts"
         uses: actions/upload-artifact@v4

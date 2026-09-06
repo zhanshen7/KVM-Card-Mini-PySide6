@@ -17,4 +17,17 @@ audio_config:
   audio_device_out: Default
   audio_support: false
   buffer_ms: 40
+remote_config:
+  enabled: false
+  remote_only: false
+  microphone_enabled: true
+  microphone_output_device: Default
+  microphone_buffer_ms: 40
+  listen_address: 0.0.0.0
+  port: 48220
+  access_token: ''
+  max_fps: 30
+  datagram_bytes: 1200
+  adaptive_bitrate: true
+  max_bitrate_mbps: 12
 """

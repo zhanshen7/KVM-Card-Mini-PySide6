@@ -14,7 +14,14 @@ import yaml
 from default import default_config
 from loguru import logger
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, QTranslator, Signal
-from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QPixmap, QSurfaceFormat
+from PySide6.QtGui import (
+    QAction,
+    QCursor,
+    QGuiApplication,
+    QIcon,
+    QPixmap,
+    QSurfaceFormat,
+)
 from PySide6.QtMultimedia import (
     QAudioFormat,
     QAudioSink,
@@ -22,6 +29,8 @@ from PySide6.QtMultimedia import (
     QCamera,
     QMediaCaptureSession,
     QMediaDevices,
+    QVideoFrameFormat,
+    QVideoSink,
 )
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -34,6 +43,14 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QWidget,
+)
+from remote_audio import RemoteMicrophonePlayer
+from remote_host_ui import RemoteHostSettingsDialog, new_access_token
+from remote_protocol import CAPABILITY_H264
+from remote_transport import (
+    LatestH264Encoder,
+    RemoteHost,
+    nv12_data_from_video_frame,
 )
 from ui import (
     device_setup_dialog_ui,
@@ -136,6 +153,19 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.audio_frame_size = 0
         self.audio_max_pending = 0
         self.device_connected = False
+        self.remote_host = None
+        self.remote_h264_encoder = None
+        self.remote_microphone_player = RemoteMicrophonePlayer(self)
+        self.remote_microphone_player.errorOccurred.connect(
+            self._remote_microphone_error
+        )
+        self._remote_last_frame_time = 0.0
+        self._remote_video_mode = ""
+        self._remote_client_description = ""
+        self.remote_only_mode = False
+        self._remote_only_started_capture = False
+        self._remote_only_restore_mouse_capture = False
+        self._remote_only_restore_hook = False
 
         # 子窗口
         self.device_setup_dialog = MyDeviceSetupDialog()
@@ -153,8 +183,34 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.config = self.configfile["config"]
             self.video_config = self.configfile["video_config"]
             self.audio_config = self.configfile["audio_config"]
+            self.remote_config = self.configfile.setdefault("remote_config", {})
             self.config.setdefault("mouse_report_freq", 125)
             self.audio_config.setdefault("buffer_ms", 40)
+            remote_defaults = {
+                "enabled": False,
+                "remote_only": False,
+                "microphone_enabled": True,
+                "microphone_output_device": "Default",
+                "microphone_buffer_ms": 40,
+                "listen_address": "0.0.0.0",
+                "port": 48220,
+                "access_token": "",
+                "max_fps": 30,
+                "datagram_bytes": 1200,
+                "adaptive_bitrate": True,
+                "max_bitrate_mbps": 12,
+            }
+            for key, value in remote_defaults.items():
+                self.remote_config.setdefault(key, value)
+            for obsolete_key in (
+                "video_codec",
+                "max_width",
+                "jpeg_quality",
+                "direct_jpeg",
+            ):
+                self.remote_config.pop(obsolete_key, None)
+            if not self.remote_config["access_token"]:
+                self.remote_config["access_token"] = new_access_token()
             self.relative_mouse_speed = self.config["relative_mouse_speed"]
             if self.config["mouse_report_freq"] != 0:
                 self.mouse_report_interval = 1000 / self.config["mouse_report_freq"]
@@ -255,12 +311,53 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.actionSystem_hook.setIcon(load_icon("hook"))
         self.actionRelative_mouse.setIcon(load_icon("relative"))
 
+        # The main program remains a fully local KVM Host. Remote access is an
+        # optional sidecar that publishes capture frames and accepts HID state.
+        self.menu_remote = self.menuBar().addMenu("远程")
+        self.action_remote_host_enabled = QAction("启用远程 Host", self)
+        self.action_remote_host_enabled.setCheckable(True)
+        self.action_remote_host_enabled.setChecked(
+            bool(self.remote_config.get("enabled", False))
+        )
+        self.action_remote_host_settings = QAction("Host 设置…", self)
+        self.action_remote_only = QAction("仅启用远程 Host", self)
+        self.action_remote_only.setCheckable(True)
+        self.action_remote_only.setChecked(
+            bool(self.remote_config.get("remote_only", False))
+        )
+        self.action_remote_only.setToolTip(
+            "保持采集和远程传输，但关闭本机画面与本地输入"
+        )
+        self.action_remote_copy_token = QAction("复制访问令牌", self)
+        self.menu_remote.addAction(self.action_remote_host_enabled)
+        self.menu_remote.addAction(self.action_remote_only)
+        self.menu_remote.addAction(self.action_remote_host_settings)
+        self.menu_remote.addSeparator()
+        self.menu_remote.addAction(self.action_remote_copy_token)
+        self.action_remote_host_enabled.toggled.connect(self.set_remote_host_enabled)
+        self.action_remote_only.toggled.connect(self.set_remote_only_enabled)
+        self.action_remote_host_settings.triggered.connect(
+            self.show_remote_host_settings
+        )
+        self.action_remote_copy_token.triggered.connect(
+            lambda: QGuiApplication.clipboard().setText(
+                self.remote_config["access_token"]
+            )
+        )
+
         if self.video_config["keep_aspect_ratio"]:
             self.set_checked(self.actionKeep_ratio, True)
 
         # 初始化监视器
         self.videoWidget = QVideoWidget()
         self.videoWidget.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.videoWidget.videoSink().videoFrameChanged.connect(
+            self._publish_remote_video_frame
+        )
+        self.remote_video_sink = QVideoSink(self)
+        self.remote_video_sink.videoFrameChanged.connect(
+            self._publish_remote_video_frame
+        )
         self.takeCentralWidget()
         self.setCentralWidget(self.videoWidget)
         self.videoWidget.setMouseTracking(True)
@@ -276,6 +373,12 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.takeCentralWidget()
         self.setCentralWidget(self.disconnect_label)
         self.disconnect_label.show()
+
+        self.remote_only_label = QLabel()
+        self.remote_only_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.remote_only_label.setWordWrap(True)
+        self.remote_only_label.setStyleSheet("font-size: 18px; padding: 24px;")
+        self.remote_only_label.hide()
 
         # 按键绑定
         self.action_video_device_connect.triggered.connect(
@@ -369,7 +472,19 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.camera_list_inited = False
         if self.video_config["auto_connect"]:
             self.device_setup_dialog.checkBoxAutoConnect.setChecked(True)
-            QTimer.singleShot(1000, lambda: self.set_device(True, center=True))
+            if not self.remote_config.get("remote_only", False):
+                QTimer.singleShot(1000, lambda: self.set_device(True, center=True))
+
+        # Persist a generated token even while the service is disabled so the
+        # user can copy the same token before starting the remote Host.
+        try:
+            self.save_config()
+        except (OSError, yaml.YAMLError) as error:
+            logger.warning(f"Unable to save remote access defaults: {error}")
+        if self.remote_config.get("remote_only", False):
+            QTimer.singleShot(1000, lambda: self.set_remote_only_enabled(True))
+        elif self.remote_config.get("enabled", False):
+            QTimer.singleShot(0, lambda: self.set_remote_host_enabled(True))
 
     code_remap: ClassVar[dict[str, int]] = {
         "Rcontrol": 0x011D,
@@ -379,6 +494,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     }
 
     def hook_keyboard_down_event(self, event):
+        if self.remote_only_mode:
+            return True
         logger.debug(f"Hook: {event.Key} {event.ScanCode}")
         if (
             self._local_screenshot_trigger
@@ -395,6 +512,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         return False
 
     def hook_keyboard_up_event(self, event):
+        if self.remote_only_mode:
+            return True
         if (
             self._local_screenshot_trigger
             and getattr(event, "KeyID", None) == win32con.VK_SNAPSHOT
@@ -412,6 +531,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         return False
 
     def toggle_mouse_capture(self):
+        if self.remote_only_mode:
+            self.statusBar().showMessage("仅启用远程 Host 时本地输入已关闭")
+            return
         if self.status["mouse_capture"]:
             self.release_mouse()
             self.statusBar().showMessage(self.tr("Mouse capture off"))
@@ -433,6 +555,454 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         # 保存配置文件
         with open(os.path.join(ARGV_PATH, "config.yaml"), "w", encoding="utf-8") as f:
             yaml.dump(self.configfile, f)
+
+    def _set_remote_action_checked(self, checked: bool) -> None:
+        self.action_remote_host_enabled.blockSignals(True)
+        self.action_remote_host_enabled.setChecked(checked)
+        self.action_remote_host_enabled.blockSignals(False)
+
+    def _set_remote_only_action_checked(self, checked: bool) -> None:
+        self.action_remote_only.blockSignals(True)
+        self.action_remote_only.setChecked(checked)
+        self.action_remote_only.blockSignals(False)
+
+    def show_remote_host_settings(self):
+        dialog = RemoteHostSettingsDialog(
+            self.remote_config,
+            self.remote_host is not None and self.remote_host.is_running,
+            self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        settings = dialog.values()
+        should_enable = settings["enabled"]
+        should_remote_only = settings["remote_only"] and should_enable
+        settings["remote_only"] = should_remote_only
+        self._stop_remote_runtime()
+        self.remote_config.clear()
+        self.remote_config.update(settings)
+        self._set_remote_action_checked(should_enable)
+        if should_remote_only:
+            self.set_remote_only_enabled(True)
+        elif self.remote_only_mode:
+            self._leave_remote_only(stop_owned_capture=not should_enable)
+        if (
+            should_enable
+            and not should_remote_only
+            and not self._start_remote_host(show_errors=True)
+        ):
+            self.remote_config["enabled"] = False
+            self._set_remote_action_checked(False)
+        try:
+            self.save_config()
+        except (OSError, yaml.YAMLError) as error:
+            QMessageBox.warning(
+                self,
+                "Host 设置",
+                f"无法保存远程设置：{error}",
+            )
+
+    def set_remote_host_enabled(self, enabled: bool):
+        if enabled:
+            enabled = self._start_remote_host(show_errors=True)
+        else:
+            if self.remote_only_mode:
+                self._leave_remote_only(stop_owned_capture=True)
+            self._stop_remote_runtime()
+        self.remote_config["enabled"] = enabled
+        if not enabled:
+            self.remote_config["remote_only"] = False
+            self._set_remote_only_action_checked(False)
+        self._set_remote_action_checked(enabled)
+        try:
+            self.save_config()
+        except (OSError, yaml.YAMLError) as error:
+            logger.warning(f"Unable to save remote Host state: {error}")
+
+    def set_remote_only_enabled(self, enabled: bool):
+        if not enabled:
+            self._leave_remote_only(stop_owned_capture=False)
+            self.remote_config["remote_only"] = False
+            self._set_remote_only_action_checked(False)
+            try:
+                self.save_config()
+            except (OSError, yaml.YAMLError) as error:
+                logger.warning(f"Unable to save remote-only state: {error}")
+            return
+
+        if not self._start_remote_host(show_errors=True):
+            self.remote_only_mode = False
+            self.remote_config["remote_only"] = False
+            self.remote_config["enabled"] = False
+            self._set_remote_only_action_checked(False)
+            self._set_remote_action_checked(False)
+            try:
+                self.save_config()
+            except (OSError, yaml.YAMLError) as error:
+                logger.warning(f"Unable to save remote-only state: {error}")
+            return
+
+        was_remote_only = self.remote_only_mode
+        if not was_remote_only:
+            self._remote_only_restore_mouse_capture = bool(self.status["mouse_capture"])
+            self._remote_only_restore_hook = bool(self.hook_state)
+        self.remote_only_mode = True
+        self.remote_config["remote_only"] = True
+        self.remote_config["enabled"] = True
+        self._set_remote_only_action_checked(True)
+        self._set_remote_action_checked(True)
+        self._disable_local_input_for_remote_only()
+
+        if self.camera is None or self.capture_session is None:
+            if not was_remote_only:
+                self._remote_only_started_capture = True
+            if not self.set_device(True):
+                self._show_remote_only("无法打开已配置的采集设备，请检查设备设置")
+        else:
+            self._configure_video_output()
+            self._show_remote_only()
+
+        try:
+            self.save_config()
+        except (OSError, yaml.YAMLError) as error:
+            logger.warning(f"Unable to save remote-only state: {error}")
+
+    def _disable_local_input_for_remote_only(self) -> None:
+        if self.status["fullscreen"]:
+            self.fullscreen_func()
+        self._stop_direct_audio()
+        self.mouse_scroll_timer.stop()
+        if self.hook_state:
+            self.set_system_hook(False)
+        if self.status["mouse_capture"]:
+            self.release_mouse()
+        self.reset_keymouse(1)
+        self.reset_keymouse(3)
+        self._restore_track = False
+        self._new_mouse_report = 0
+        self._last_mouse_pos = None
+        self.rel_x = 0
+        self.rel_y = 0
+        self.hook_pressed_keys.clear()
+        for action in (
+            self.actionCapture_mouse,
+            self.actionRelease_mouse,
+            self.actionSystem_hook,
+            self.actionRelative_mouse,
+            self.actionReload_Key_Mouse,
+            self.actionReload_MCU,
+            self.actionResetKeyboard,
+            self.actionResetMouse,
+            self.action_fullscreen,
+            self.action_Resize_window,
+            self.actionKeep_ratio,
+        ):
+            action.setEnabled(False)
+        self.statusbar_lock_btn.setEnabled(False)
+        self.statusbar_btn5.setEnabled(False)
+        self.statusbar_icon2.setEnabled(False)
+        self.statusbar_icon3.setEnabled(False)
+        self.statusbar_fullscreen_btn.setEnabled(False)
+
+    def _leave_remote_only(self, stop_owned_capture: bool) -> None:
+        owned_capture = self._remote_only_started_capture
+        restore_mouse_capture = self._remote_only_restore_mouse_capture
+        restore_hook = self._remote_only_restore_hook
+        self.remote_only_mode = False
+        self.remote_config["remote_only"] = False
+        self._remote_only_started_capture = False
+        self._remote_only_restore_mouse_capture = False
+        self._remote_only_restore_hook = False
+        self._set_remote_only_action_checked(False)
+        for action in (
+            self.actionCapture_mouse,
+            self.actionRelease_mouse,
+            self.actionSystem_hook,
+            self.actionRelative_mouse,
+            self.actionReload_Key_Mouse,
+            self.actionReload_MCU,
+            self.actionResetKeyboard,
+            self.actionResetMouse,
+            self.action_fullscreen,
+            self.action_Resize_window,
+            self.actionKeep_ratio,
+        ):
+            action.setEnabled(True)
+        self.statusbar_lock_btn.setEnabled(True)
+        self.statusbar_btn5.setEnabled(True)
+        self.statusbar_icon2.setEnabled(True)
+        self.statusbar_icon3.setEnabled(True)
+        self.statusbar_fullscreen_btn.setEnabled(True)
+
+        if stop_owned_capture and owned_capture:
+            self.set_device(False)
+        elif self.camera is not None and self.capture_session is not None:
+            if (
+                self.audio_config.get("audio_support", False)
+                and self.audio_source is None
+            ):
+                self.set_device(True)
+            else:
+                self._configure_video_output()
+                self._show_local_preview()
+        else:
+            self._show_disconnected()
+
+        restore_local_input = self.camera is not None
+        self.status["mouse_capture"] = bool(
+            restore_local_input and restore_mouse_capture
+        )
+        self.statusbar_icon3.setPixmap(
+            load_pixmap("mouse" if self.status["mouse_capture"] else "mouse-off")
+        )
+        if restore_local_input and restore_hook:
+            self.set_system_hook(True)
+
+    def _start_remote_host(self, show_errors: bool = False) -> bool:
+        if self.remote_host is not None and self.remote_host.is_running:
+            return True
+        host = RemoteHost(
+            self.remote_config["listen_address"],
+            int(self.remote_config["port"]),
+            str(self.remote_config["access_token"]),
+            int(self.remote_config["max_fps"]),
+            int(self.remote_config.get("datagram_bytes", 1200)),
+            parent=self,
+            microphone_allowed=bool(self.remote_config.get("microphone_enabled", True)),
+            max_bitrate_mbps=float(self.remote_config.get("max_bitrate_mbps", 12)),
+            adaptive_bitrate=bool(self.remote_config.get("adaptive_bitrate", True)),
+        )
+        host.reportReady.connect(self._handle_remote_report)
+        host.clientChanged.connect(self._remote_client_changed)
+        host.microphoneStartRequested.connect(self._remote_microphone_start_requested)
+        host.microphonePcmReady.connect(self._remote_microphone_pcm_ready)
+        host.microphoneStopped.connect(self._remote_microphone_stopped)
+        error_messages = []
+        host.errorOccurred.connect(error_messages.append)
+        host.errorOccurred.connect(self._remote_host_error)
+        if not host.start():
+            host.deleteLater()
+            message = error_messages[-1] if error_messages else "远程 Host 启动失败"
+            if show_errors:
+                QMessageBox.critical(self, "远程 Host", message)
+            return False
+
+        h264_encoder = LatestH264Encoder(
+            int(self.remote_config["max_fps"]),
+            float(self.remote_config.get("max_bitrate_mbps", 12)) * 0.9,
+            self,
+        )
+        h264_encoder.encoded.connect(host.send_h264)
+        h264_encoder.streamReset.connect(host.reset_video_stream)
+        h264_encoder.backendChanged.connect(self._remote_h264_backend_changed)
+        h264_encoder.encodingError.connect(self._remote_h264_error)
+        host.bitrateChanged.connect(
+            lambda bitrate_bps: h264_encoder.set_bitrate(bitrate_bps * 0.9)
+        )
+        host.keyframeRequested.connect(h264_encoder.force_keyframe)
+        h264_encoder.start()
+        self.remote_host = host
+        self.remote_h264_encoder = h264_encoder
+        self._remote_h264_failed = False
+        self._remote_last_frame_time = 0.0
+        self._remote_video_mode = ""
+        self.remote_config["enabled"] = True
+        endpoint = (
+            f"{self.remote_config['listen_address']}:{self.remote_config['port']}/UDP"
+        )
+        self.statusBar().showMessage(f"远程 Host 已启动：{endpoint}", 5000)
+        self.action_remote_host_enabled.setText("远程 Host 已启用")
+        restart_capture = self._select_remote_nv12_capture()
+        if restart_capture and self.camera is not None:
+            self.set_device(True)
+        return True
+
+    def _stop_remote_runtime(self) -> None:
+        self.remote_microphone_player.stop()
+        h264_encoder = self.remote_h264_encoder
+        self.remote_h264_encoder = None
+        if h264_encoder is not None:
+            h264_encoder.stop()
+            h264_encoder.deleteLater()
+        host = self.remote_host
+        self.remote_host = None
+        if host is not None:
+            host.stop()
+            host.deleteLater()
+        self._remote_client_description = ""
+        self._remote_video_mode = ""
+        if hasattr(self, "action_remote_host_enabled"):
+            self.action_remote_host_enabled.setText("启用远程 Host")
+
+    def _remote_host_error(self, message: str) -> None:
+        logger.warning(f"Remote Host: {message}")
+        self.statusBar().showMessage(message, 5000)
+
+    def _remote_h264_backend_changed(self, backend: str) -> None:
+        self._remote_h264_failed = False
+        logger.info(f"Remote H.264 backend: {backend}")
+        self.statusBar().showMessage(f"远程视频：NV12 → {backend} H.264", 5000)
+
+    def _remote_h264_error(self, message: str) -> None:
+        if getattr(self, "_remote_h264_failed", False):
+            return
+        self._remote_h264_failed = True
+        logger.warning(f"Remote H.264: {message}")
+        self.statusBar().showMessage(f"{message}；远程画面已停止", 8000)
+
+    def _select_remote_nv12_capture(self) -> bool:
+        """Select an NV12 camera mode at the configured resolution.
+
+        Returns true when an active camera must be restarted for the new format.
+        """
+        if self.camera_info is None:
+            self.update_device_info()
+        if self.camera_info is None:
+            return False
+        width = int(self.video_config["resolution_X"])
+        height = int(self.video_config["resolution_Y"])
+        nv12_formats = [
+            camera_format
+            for camera_format in self.camera_info.videoFormats()
+            if camera_format.resolution().width() == width
+            and camera_format.resolution().height() == height
+            and camera_format.pixelFormat() == QVideoFrameFormat.PixelFormat.Format_NV12
+        ]
+        if not nv12_formats:
+            logger.warning(
+                f"The capture device has no NV12 mode at {width}x{height}; "
+                "remote H.264 video cannot start"
+            )
+            return False
+        changed = self.video_config.get("format") != "NV12"
+        self.video_config["format"] = "NV12"
+        target_fps = float(self.remote_config.get("max_fps", 30))
+        frame_rates = sorted({float(fmt.maxFrameRate()) for fmt in nv12_formats})
+        rates_within_limit = [fps for fps in frame_rates if fps <= target_fps + 0.01]
+        selected_fps = (
+            max(rates_within_limit)
+            if rates_within_limit
+            else min(frame_rates, key=lambda fps: abs(fps - target_fps))
+        )
+        current_fps = self.video_config.get("frame_rate")
+        if current_fps is None or abs(float(current_fps) - selected_fps) >= 0.01:
+            self.video_config["frame_rate"] = selected_fps
+            changed = True
+        if self.camera is None:
+            return False
+        return changed or (
+            self.camera.cameraFormat().pixelFormat()
+            != QVideoFrameFormat.PixelFormat.Format_NV12
+        )
+
+    def _remote_microphone_start_requested(self, stream_id: int) -> None:
+        host = self.remote_host
+        if host is None or host.microphone_stream_id != stream_id:
+            return
+        accepted, message = self.remote_microphone_player.start(
+            str(self.remote_config.get("microphone_output_device", "Default")),
+            int(self.remote_config.get("microphone_buffer_ms", 40)),
+        )
+        if not accepted:
+            self.remote_microphone_player.stop()
+        if self.remote_host is host:
+            host.set_microphone_status(stream_id, accepted, message)
+        if accepted:
+            self.statusBar().showMessage("远程客户端麦克风已开启", 5000)
+        else:
+            logger.warning(f"Remote microphone rejected: {message}")
+            self.statusBar().showMessage(f"远程麦克风启动失败：{message}", 5000)
+        if self.remote_only_mode:
+            self._show_remote_only()
+
+    def _remote_microphone_pcm_ready(
+        self,
+        stream_id: int,
+        sequence: int,
+        pcm: bytes,
+    ) -> None:
+        self.remote_microphone_player.push_packet(stream_id, sequence, pcm)
+
+    def _remote_microphone_stopped(self) -> None:
+        was_active = self.remote_microphone_player.active
+        self.remote_microphone_player.stop()
+        if was_active:
+            self.statusBar().showMessage("远程客户端麦克风已关闭", 5000)
+        if self.remote_only_mode:
+            self._show_remote_only()
+
+    def _remote_microphone_error(self, message: str) -> None:
+        host = self.remote_host
+        stream_id = host.microphone_stream_id if host is not None else None
+        self.remote_microphone_player.stop()
+        if host is not None and stream_id is not None:
+            host.set_microphone_status(stream_id, False, message)
+        logger.warning(f"Remote microphone: {message}")
+        self.statusBar().showMessage(f"远程麦克风错误：{message}", 5000)
+        if self.remote_only_mode:
+            self._show_remote_only()
+
+    def _remote_client_changed(self, connected: bool, description: str) -> None:
+        self._remote_client_description = description if connected else ""
+        if connected:
+            self.statusBar().showMessage(f"远程客户端已连接：{description}", 5000)
+            self.action_remote_host_enabled.setText("远程 Host 已启用（客户端已连接）")
+        else:
+            self.statusBar().showMessage(description, 5000)
+            self.action_remote_host_enabled.setText("远程 Host 已启用")
+        if self.remote_only_mode:
+            self._show_remote_only()
+
+    def _publish_remote_video_frame(self, frame) -> None:
+        if (
+            self.remote_host is None
+            or not self.remote_host.has_client
+            or self.remote_h264_encoder is None
+            or not frame.isValid()
+        ):
+            return
+        now = time.monotonic()
+        frame_interval = 1.0 / max(1, int(self.remote_config["max_fps"]))
+        if now - self._remote_last_frame_time < frame_interval:
+            return
+        self._remote_last_frame_time = now
+        capture_timestamp_ns = time.monotonic_ns()
+        if getattr(self, "_remote_h264_failed", False):
+            return
+        if not self.remote_host.peer_capabilities & CAPABILITY_H264:
+            if self._remote_video_mode != "h264-unsupported":
+                self._remote_video_mode = "h264-unsupported"
+                logger.warning("Remote Client does not support H.264")
+                self.statusBar().showMessage(
+                    "远程客户端不支持 H.264，无法传输画面",
+                    8000,
+                )
+            return
+        nv12_frame = nv12_data_from_video_frame(frame)
+        if nv12_frame is None:
+            if self._remote_video_mode != "nv12-required":
+                self._remote_video_mode = "nv12-required"
+                logger.warning("Remote H.264 requires an NV12 capture format")
+                self.statusBar().showMessage(
+                    "远程 H.264 需要采集卡使用 NV12 格式",
+                    8000,
+                )
+            return
+        if self._remote_video_mode != "h264-amf":
+            self._remote_video_mode = "h264-amf"
+            logger.info("Remote video is using NV12 -> AMD AMF H.264")
+            self.statusBar().showMessage(
+                "远程视频：NV12 → AMD AMF 硬件编码 H.264",
+                5000,
+            )
+        self.remote_h264_encoder.submit(nv12_frame, capture_timestamp_ns)
+
+    def _handle_remote_report(self, report: list[int]) -> None:
+        # The Qt signal is delivered on this object's GUI thread, keeping the
+        # global HID handle single-owner just like local input.
+        if not self.device_connected:
+            return
+        self._hid_signal.emit(report.copy())
 
     def audio_checkbox_switch(self):
         if self.device_setup_dialog.checkBoxAudio.isChecked():
@@ -708,8 +1278,60 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.takeCentralWidget()
         self.setCentralWidget(self.disconnect_label)
         self.videoWidget.hide()
+        self.remote_only_label.hide()
         self.disconnect_label.show()
         self.setWindowTitle("USB KVM Client")
+
+    def _configure_video_output(self) -> None:
+        if self.capture_session is None:
+            return
+        if self.remote_only_mode:
+            self.capture_session.setVideoSink(self.remote_video_sink)
+        else:
+            self.capture_session.setVideoOutput(self.videoWidget)
+
+    def _show_local_preview(self) -> None:
+        if self.camera is None:
+            self._show_disconnected()
+            return
+        fps = self.camera.cameraFormat().maxFrameRate()
+        self.takeCentralWidget()
+        self.setCentralWidget(self.videoWidget)
+        self.disconnect_label.hide()
+        self.remote_only_label.hide()
+        self.videoWidget.show()
+        self.setWindowTitle(
+            f"USB KVM Client - {self.video_config['resolution_X']}x"
+            f"{self.video_config['resolution_Y']} @ {fps:.1f}"
+        )
+
+    def _show_remote_only(self, detail: str = "") -> None:
+        capture_state = "采集卡已开启" if self.camera_opened else "采集卡未连接"
+        client_state = (
+            f"远程客户端已连接：{self._remote_client_description}"
+            if self._remote_client_description
+            else "等待远程客户端连接"
+        )
+        lines = [
+            "仅启用远程 Host",
+            "本机画面与本地键鼠控制已关闭",
+            capture_state,
+            client_state,
+            (
+                "远程麦克风：已允许"
+                if self.remote_config.get("microphone_enabled", True)
+                else "远程麦克风：未允许"
+            ),
+        ]
+        if detail:
+            lines.append(detail)
+        self.remote_only_label.setText("\n\n".join(lines))
+        self.takeCentralWidget()
+        self.setCentralWidget(self.remote_only_label)
+        self.videoWidget.hide()
+        self.disconnect_label.hide()
+        self.remote_only_label.show()
+        self.setWindowTitle("USB KVM Client - 仅启用远程 Host")
 
     def camera_error_occurred(self, error, message):
         if self.camera is None:
@@ -724,7 +1346,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         )
         self.camera_info = None
         self.device_event_handle("video_error")
-        self._show_disconnected()
+        if self.remote_only_mode:
+            self._show_remote_only("采集设备已断开")
+        else:
+            self._show_disconnected()
         QTimer.singleShot(0, self._teardown_media)
         QMessageBox.critical(self, self.tr("Device Error"), error_s)
 
@@ -897,7 +1522,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             )
         )
 
-        if self.device_setup_dialog.checkBoxAudio.isChecked():
+        if (
+            not self.remote_only_mode
+            and self.device_setup_dialog.checkBoxAudio.isChecked()
+        ):
             in_devices = QMediaDevices.audioInputs()
             out_devices = QMediaDevices.audioOutputs()
             in_device_name = self.audio_config["audio_device_in"]
@@ -935,17 +1563,19 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 return False
 
         self.camera.errorOccurred.connect(self.camera_error_occurred)
+        self.capture_session = QMediaCaptureSession()
+        self.capture_session.setCamera(self.camera)
+        self._configure_video_output()
         self.camera.start()
         if not self.camera.isActive():
             self._teardown_media()
             self.video_alert(self.tr("Video device connect failed"))
             return False
 
-        self.capture_session = QMediaCaptureSession()
-        self.capture_session.setCamera(self.camera)
-        self.capture_session.setVideoOutput(self.videoWidget)
-
-        if self.device_setup_dialog.checkBoxAudio.isChecked():
+        if (
+            not self.remote_only_mode
+            and self.device_setup_dialog.checkBoxAudio.isChecked()
+        ):
             if not self._start_direct_audio():
                 self._teardown_media()
                 self.video_alert(self.tr("Audio stream could not be opened"))
@@ -962,25 +1592,29 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         if state:
             self._teardown_media()
             if not self.setup_device():
-                self._show_disconnected()
-                return
-            if not self.status["fullscreen"]:
+                if self.remote_only_mode:
+                    self._show_remote_only("无法打开已配置的采集设备")
+                else:
+                    self._show_disconnected()
+                return False
+            if not self.status["fullscreen"] and not self.remote_only_mode:
                 self.resize_window_func(center=center)
             if self.camera is None:
-                self._show_disconnected()
-                return
+                if self.remote_only_mode:
+                    self._show_remote_only("采集设备未连接")
+                else:
+                    self._show_disconnected()
+                return False
             fps = self.camera.cameraFormat().maxFrameRate()
             self.device_event_handle("video_ok")
-            self.takeCentralWidget()
-            self.setCentralWidget(self.videoWidget)
-            self.disconnect_label.hide()
-            self.videoWidget.show()
-            self.setWindowTitle(
-                f"USB KVM Client - {self.video_config['resolution_X']}x{self.video_config['resolution_Y']} @ {fps:.1f}"
-            )
+            if self.remote_only_mode:
+                self._show_remote_only()
+            else:
+                self._show_local_preview()
             if self.dynamic_mouse_report_interval and fps > 0:
                 self.mouse_report_interval = 1000 / fps
                 self._mouse_report_timer.setInterval(round(self.mouse_report_interval))
+            return True
         else:
             if (
                 self.camera is None
@@ -988,13 +1622,24 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 and self.audio_source is None
                 and self.audio_sink is None
             ):
-                return
+                if self.remote_only_mode:
+                    self._show_remote_only("采集已关闭，远程客户端将没有画面")
+                else:
+                    self._show_disconnected()
+                return True
             self._teardown_media()
             self.device_event_handle("video_close")
-            self._show_disconnected()
+            if self.remote_only_mode:
+                self._show_remote_only("采集已关闭，远程客户端将没有画面")
+            else:
+                self._show_disconnected()
+            return True
 
     # 捕获鼠标功能
     def capture_mouse(self):
+        if self.remote_only_mode:
+            self.statusBar().showMessage("仅启用远程 Host 时本地输入已关闭")
+            return
         self.status["mouse_capture"] = True
         self.statusbar_icon3.setPixmap(load_pixmap("mouse"))
         self.statusBar().showMessage(
@@ -1144,8 +1789,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         elif s == "video_ok":
             self.statusBar().showMessage(self.tr("Video device connected"))
             self.statusbar_icon1.setPixmap(load_pixmap("video"))
-            self.status["mouse_capture"] = True
-            self.statusbar_icon3.setPixmap(load_pixmap("mouse"))
+            self.status["mouse_capture"] = not self.remote_only_mode
+            self.statusbar_icon3.setPixmap(
+                load_pixmap("mouse-off" if self.remote_only_mode else "mouse")
+            )
             self.camera_opened = True
             self.check_device_timer.stop()
         elif s == "device_disconnect":
@@ -1173,6 +1820,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.set_system_hook(not self.hook_state)
 
     def set_system_hook(self, enabled):
+        if enabled and self.remote_only_mode:
+            self.statusBar().showMessage("仅启用远程 Host 时系统键盘钩子已关闭")
+            return
         if self.hook_state == enabled:
             return
         self.hook_state = enabled
@@ -1267,6 +1917,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         super().changeEvent(event)
         if not getattr(self, "status", {}).get("init_ok"):
             return
+        if self.remote_only_mode:
+            return
         if not self.isActiveWindow():  # 窗口失去焦点时重置键盘，防止卡键
             self.reset_keymouse(1)
 
@@ -1288,6 +1940,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     _last_click_time = 0
 
     def mousePressEvent(self, event):
+        if self.remote_only_mode:
+            return
         if (
             not self.status["mouse_capture"]
             and self.device_connected
@@ -1580,6 +2234,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
 
     # 键盘按下事件
     def keyPressEvent(self, event):
+        if self.remote_only_mode:
+            return
         if self._local_screenshot_trigger and event.key() == Qt.Key.Key_Print:
             return
         if event.isAutoRepeat():
@@ -1590,6 +2246,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.keyPress(event.nativeScanCode())
 
     def keyPress(self, scancode: int):
+        if self.remote_only_mode:
+            return
         if scancode == 0x0057:  # F11
             self.fullscreen_func()
             return
@@ -1601,6 +2259,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
 
     # 键盘松开事件
     def keyReleaseEvent(self, event):
+        if self.remote_only_mode:
+            return
         if event.isAutoRepeat():
             return
         if self._local_screenshot_trigger and event.key() == Qt.Key.Key_Print:
@@ -1608,6 +2268,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.keyRelease(event.nativeScanCode())
 
     def keyRelease(self, scancode: int):
+        if self.remote_only_mode:
+            return
         if scancode == 0x0057:  # F11 is reserved for fullscreen
             return
         if scancode == 0x0138:  # Right Alt is reserved for mouse release
@@ -1642,6 +2304,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.check_device_timer.stop()
         self._mouse_report_timer.stop()
         self.set_system_hook(False)
+        self._stop_remote_runtime()
         if self.device_connected:
             self.reset_keymouse(1)
             self.reset_keymouse(3)
@@ -1649,6 +2312,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         super().closeEvent(event)
 
     def focusInEvent(self, event):
+        if self.remote_only_mode:
+            super().focusInEvent(event)
+            return
         if self._restore_track:
             self._restore_track = False
             self.status["mouse_capture"] = True
@@ -1659,6 +2325,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         super().focusInEvent(event)
 
     def focusOutEvent(self, event):
+        if self.remote_only_mode:
+            super().focusOutEvent(event)
+            return
         if self.status["mouse_capture"]:
             self.status["mouse_capture"] = False
             self._restore_track = True

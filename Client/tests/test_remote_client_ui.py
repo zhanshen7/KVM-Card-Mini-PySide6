@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest.mock import patch
 
@@ -28,6 +29,26 @@ class RemoteClientInteractionTests(unittest.TestCase):
         self.addCleanup(window.close)
         return window
 
+    def test_live_rates_decay_to_zero_and_disconnect_clears_them(self):
+        window = self.make_window()
+        window.client.session = 1
+        window.frame_times.extend([8.0, 9.2, 9.6, 9.9])
+        window._bandwidth_sample_time = 9.5
+        window._bandwidth_sample_bytes = 100
+        window.client.received_bytes = 625100
+        with patch("remote_client.time.monotonic", return_value=10.0):
+            window._update_network_status()
+        self.assertIn("FPS: 3.0", window.network_status_label.text())
+        self.assertIn("带宽: 10.0 Mbps", window.network_status_label.text())
+        with patch("remote_client.time.monotonic", return_value=11.1):
+            window._update_network_status()
+        self.assertIn("FPS: 0.0", window.network_status_label.text())
+        self.assertIn("带宽: 0.0 Mbps", window.network_status_label.text())
+        window.client.session = 0
+        window._reset_network_metrics()
+        self.assertIn("FPS: --", window.network_status_label.text())
+        self.assertIn("带宽: -- Mbps", window.network_status_label.text())
+
     def test_title_omits_frame_rate_and_latency(self):
         window = self.make_window()
         window.client.session = 1
@@ -43,6 +64,26 @@ class RemoteClientInteractionTests(unittest.TestCase):
         )
         self.assertNotIn("FPS", window.windowTitle())
         self.assertNotIn("RTT", window.windowTitle())
+
+    def test_short_video_stall_keeps_last_frame_while_requesting_recovery(self):
+        window = self.make_window()
+        window.client.session = 1
+        image = QImage(8, 8, QImage.Format.Format_RGB32)
+        image.fill(0)
+        window.video.set_frame(image)
+        window.last_frame_received = time.monotonic() - 3.0
+
+        with (
+            patch.object(window.h264_decoder, "clear") as clear,
+            patch.object(window.client, "request_keyframe") as request_keyframe,
+        ):
+            window._check_video_freshness()
+
+        self.assertTrue(window.video_recovery_active)
+        self.assertTrue(window.video.is_ready)
+        clear.assert_called_once_with()
+        request_keyframe.assert_called_once_with()
+        self.assertIn("正在请求关键帧恢复", window.statusBar().currentMessage())
 
     def test_absolute_capture_releases_when_pointer_leaves_video(self):
         window = self.make_window()
@@ -98,7 +139,7 @@ class RemoteClientInteractionTests(unittest.TestCase):
         )
         self.assertTrue(window.menuBar().isHidden())
         self.assertTrue(window.input_captured)
-        self.assertEqual(window.video.cursor().shape().name, "BlankCursor")
+        self.assertEqual(window.video.cursor().shape().name, "ArrowCursor")
 
         bottom_right = window.video.rect().bottomRight()
         window.video.pointerPositionChanged.emit(
@@ -115,7 +156,7 @@ class RemoteClientInteractionTests(unittest.TestCase):
         self.assertTrue(window.menuBar().isHidden())
         self.assertFalse(window.statusBar().isHidden())
 
-    def test_fullscreen_hides_chrome_and_captures_pointer_on_entry(self):
+    def test_fullscreen_keeps_cursor_visible_and_captures_pointer_on_entry(self):
         window = self.make_window()
         window.client.session = 1
         window.system_keyboard_hook = False
@@ -138,7 +179,7 @@ class RemoteClientInteractionTests(unittest.TestCase):
         self.assertTrue(window.menuBar().isHidden())
         self.assertTrue(window.statusBar().isHidden())
         self.assertTrue(window.input_captured)
-        self.assertEqual(window.video.cursor().shape().name, "BlankCursor")
+        self.assertEqual(window.video.cursor().shape().name, "ArrowCursor")
 
         window.release_input()
         window.video.pointerPositionChanged.emit(

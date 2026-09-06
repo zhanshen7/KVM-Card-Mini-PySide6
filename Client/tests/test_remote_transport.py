@@ -9,7 +9,9 @@ from remote_protocol import (
     CAPABILITY_AUDIO_DOWNLINK,
     CAPABILITY_H264,
     CAPABILITY_MICROPHONE_UPLINK,
+    CAPABILITY_VIDEO_FEC,
     CAPABILITY_VIDEO_FEEDBACK,
+    CAPABILITY_VIDEO_STAGE_TIMING,
     MIC_PCM_BYTES,
     fragment_h264,
     pack_time_sync_reply,
@@ -24,6 +26,7 @@ from remote_transport import (
     LatestH264Decoder,
     LatestH264Encoder,
     Nv12FrameData,
+    QueuedVideoDatagram,
     RemoteClient,
     RemoteHost,
     VideoPacketLossTracker,
@@ -63,8 +66,8 @@ class TransportLoopbackTests(unittest.TestCase):
         loss_samples = []
         host.reportReady.connect(reports.append)
         client.h264FrameReady.connect(
-            lambda access_unit, timestamp_ns, keyframe: h264_frames.append(
-                (access_unit, timestamp_ns, keyframe)
+            lambda access_unit, timestamp_ns, _encoded_ns, _received_ns, keyframe: (
+                h264_frames.append((access_unit, timestamp_ns, keyframe))
             )
         )
         client.audioPcmReady.connect(
@@ -84,10 +87,15 @@ class TransportLoopbackTests(unittest.TestCase):
             )
         )
         self.assertTrue(self.wait_for(lambda: rtt_samples))
+        self.assertGreater(client.received_bytes, 0)
         self.assertTrue(host.peer_capabilities & CAPABILITY_VIDEO_FEEDBACK)
         self.assertTrue(host.supported_capabilities & CAPABILITY_VIDEO_FEEDBACK)
         self.assertTrue(host.peer_capabilities & CAPABILITY_H264)
         self.assertTrue(host.supported_capabilities & CAPABILITY_H264)
+        self.assertTrue(host.peer_capabilities & CAPABILITY_VIDEO_FEC)
+        self.assertTrue(host.supported_capabilities & CAPABILITY_VIDEO_FEC)
+        self.assertTrue(host.peer_capabilities & CAPABILITY_VIDEO_STAGE_TIMING)
+        self.assertTrue(host.supported_capabilities & CAPABILITY_VIDEO_STAGE_TIMING)
         self.assertTrue(host.peer_capabilities & CAPABILITY_AUDIO_DOWNLINK)
         self.assertTrue(host.supported_capabilities & CAPABILITY_AUDIO_DOWNLINK)
         self.assertTrue(client.audio_supported)
@@ -159,6 +167,34 @@ class TransportLoopbackTests(unittest.TestCase):
             client.frame_delay_ms(1_105_000_000, 1_140_000_000),
             40.0,
         )
+        self.assertEqual(
+            client.video_stage_delays_ms(
+                1_105_000_000,
+                1_115_000_000,
+                1_120_000_000,
+                1_125_000_000,
+                1_127_000_000,
+            ),
+            (10.0, 10.0, 5.0, 2.0),
+        )
+
+    def test_temporary_udp_send_failure_keeps_video_datagram_queued(self):
+        host = RemoteHost("127.0.0.1", 0, "retry-send")
+        host.session = 1
+        host.peer_address = MagicMock()
+        host.peer_address.isLoopback.return_value = False
+        host.peer_port = 48220
+        host.socket = MagicMock()
+        host.socket.writeDatagram.return_value = -1
+        host.socket.errorString.return_value = "send buffer full"
+        host._video_tokens = 10_000
+        host._video_token_updated = time.monotonic()
+        packet = QueuedVideoDatagram(b"retry-me", True)
+        host._video_packets.append(packet)
+
+        host._drain_video_packets()
+
+        self.assertEqual(list(host._video_packets), [packet])
 
     def test_watchdogs_defer_timeout_while_datagrams_are_waiting(self):
         stale = time.monotonic() - CONNECTION_TIMEOUT_SECONDS - 1.0
@@ -320,16 +356,21 @@ class TransportLoopbackTests(unittest.TestCase):
         decoded = []
         errors = []
 
-        def receive_encoded(data, width, height, timestamp_ns, keyframe):
+        def receive_encoded(
+            data,
+            width,
+            height,
+            timestamp_ns,
+            keyframe,
+            _encoded_timestamp_ns,
+        ):
             encoded.append((data, width, height, timestamp_ns, keyframe))
             decoder.submit(data, 7, timestamp_ns, keyframe)
 
         encoder.encoded.connect(receive_encoded)
         encoder.encodingError.connect(errors.append)
-        decoder.decoded.connect(
-            lambda image, generation, timestamp_ns: decoded.append(
-                (image, generation, timestamp_ns)
-            )
+        decoder.frameAvailable.connect(
+            lambda: decoded.append(decoder.take_latest_frame())
         )
         decoder.decodingError.connect(errors.append)
         encoder.start()
@@ -348,6 +389,7 @@ class TransportLoopbackTests(unittest.TestCase):
             first_timestamp = 123_456_789
             encoder.submit(frame, first_timestamp)
             time.sleep(0.05)
+            encoder.force_keyframe()
             encoder.submit(frame, first_timestamp + 1)
             self.assertTrue(
                 self.wait_for(lambda: decoded or errors, timeout=5),
@@ -356,11 +398,23 @@ class TransportLoopbackTests(unittest.TestCase):
             self.assertFalse(errors, errors)
             self.assertTrue(encoded)
             self.assertTrue(encoded[0][4])
-            image, generation, timestamp_ns = decoded[0]
+            self.assertTrue(
+                self.wait_for(lambda: len(encoded) >= 2, timeout=2),
+                "AMF did not produce the forced IDR frame",
+            )
+            self.assertTrue(encoded[1][4])
+            latest = decoded[0]
+            self.assertIsNotNone(latest)
+            if latest is None:
+                self.fail("decoder did not publish its latest frame")
+            image, generation, timestamp_ns, _, width, height, *_ = latest
+            self.assertIsNotNone(image)
+            if image is None:
+                self.fail("test decoder unexpectedly used texture presentation")
             self.assertEqual(image.size().width(), width)
             self.assertEqual(image.size().height(), height)
             self.assertEqual(generation, 7)
-            self.assertEqual(timestamp_ns, first_timestamp)
+            self.assertIn(timestamp_ns, (first_timestamp, first_timestamp + 1))
         finally:
             encoder.stop()
             decoder.stop()
@@ -373,6 +427,25 @@ class TransportLoopbackTests(unittest.TestCase):
         decoder.submit(b"\x00\x00\x00\x01\x41p-frame", 1, 123, False)
 
         self.assertEqual(requests, [True])
+
+    def test_decoder_frame_mailbox_only_delivers_the_latest_frame(self):
+        decoder = LatestH264Decoder()
+        notifications = []
+        decoder.frameAvailable.connect(lambda: notifications.append(True))
+
+        decoder._publish_latest(None, 1, 100, 640, 360, "d3d11")
+        decoder._publish_latest(None, 1, 200, 1280, 720, "d3d11")
+
+        self.assertEqual(notifications, [True])
+        latest = decoder.take_latest_frame()
+        self.assertIsNotNone(latest)
+        if latest is None:
+            self.fail("latest-frame mailbox was unexpectedly empty")
+        self.assertEqual(latest[2], 200)
+        self.assertEqual(latest[4:6], (1280, 720))
+
+        decoder._publish_latest(None, 1, 300, 1920, 1080, "d3d11")
+        self.assertEqual(notifications, [True, True])
 
     def test_h264_decoder_resets_instead_of_building_latency(self):
         decoder = LatestH264Decoder()
@@ -393,7 +466,7 @@ class TransportLoopbackTests(unittest.TestCase):
         host.peer_address = MagicMock()
         host.peer_capabilities = CAPABILITY_H264
         host.socket = MagicMock()
-        host._video_packets.append(b"active")
+        host._video_packets.append(QueuedVideoDatagram(b"active", True))
         requests = []
         host.keyframeRequested.connect(lambda: requests.append(True))
         original_bitrate = host.video_rate.target_bps
@@ -410,10 +483,30 @@ class TransportLoopbackTests(unittest.TestCase):
         host.send_h264(b"stale-p", 640, 360, 10, False)
         self.assertEqual(len(host._video_packets), 0)
 
+    def test_h264_sender_restarts_a_stale_active_frame(self):
+        host = RemoteHost("127.0.0.1", 0, "stale-active-h264", max_fps=30)
+        host.session = 1
+        host.peer_address = MagicMock()
+        host.peer_capabilities = CAPABILITY_H264
+        host.socket = MagicMock()
+        host._video_packets.append(QueuedVideoDatagram(b"active", True))
+        host._active_video_started = time.monotonic() - 0.1
+        requests = []
+        host.keyframeRequested.connect(lambda: requests.append(True))
+
+        host.send_h264(b"next-p", 640, 360, 2, False)
+
+        self.assertEqual(len(host._video_packets), 0)
+        self.assertEqual(len(host._pending_h264_frames), 0)
+        self.assertTrue(host._h264_recovery_pending)
+        self.assertEqual(requests, [True])
+
     def test_sender_queue_trim_does_not_report_unsent_packets_as_network_loss(self):
         host = RemoteHost("127.0.0.1", 0, "packet-accounting")
         host.video_packet_id = 105
-        host._video_packets.extend([b"unsent"] * 5)
+        host._video_packets.extend(
+            QueuedVideoDatagram(b"unsent", True) for _ in range(5)
+        )
 
         host._clear_video_queue()
 
@@ -427,7 +520,7 @@ class TransportLoopbackTests(unittest.TestCase):
         frames = []
         client.h264StreamInterrupted.connect(lambda: interrupted.append(True))
         client.h264FrameReady.connect(
-            lambda data, timestamp_ns, keyframe: frames.append(
+            lambda data, timestamp_ns, _encoded_ns, _received_ns, keyframe: frames.append(
                 (data, timestamp_ns, keyframe)
             )
         )
@@ -533,6 +626,13 @@ class TransportLoopbackTests(unittest.TestCase):
 
         disabled = AdaptiveVideoBitrate(12, enabled=False)
         self.assertEqual(disabled.update(1000, 2000, 50), 12_000_000)
+
+    def test_fec_strength_tracks_smoothed_packet_loss(self):
+        controller = AdaptiveVideoBitrate(12, enabled=True)
+        self.assertEqual(controller.fec_group_size(), 12)
+        for _ in range(3):
+            controller.update(100, 100, 8)
+        self.assertLessEqual(controller.fec_group_size(), 8)
 
 
 if __name__ == "__main__":

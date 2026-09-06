@@ -5,7 +5,9 @@ from remote_protocol import (
     CAPABILITY_AUDIO_DOWNLINK,
     CAPABILITY_H264,
     CAPABILITY_MICROPHONE_UPLINK,
+    CAPABILITY_VIDEO_FEC,
     CAPABILITY_VIDEO_FEEDBACK,
+    CAPABILITY_VIDEO_STAGE_TIMING,
     MAGIC,
     MAX_MIC_STATUS_MESSAGE_BYTES,
     MIC_CHANNELS,
@@ -31,6 +33,7 @@ from remote_protocol import (
     pack_time_sync,
     pack_time_sync_reply,
     pack_video_feedback,
+    packetize_h264_with_fec,
     sequence_is_newer,
     unpack_audio_data,
     unpack_capabilities,
@@ -47,6 +50,9 @@ from remote_protocol import (
     unpack_sequence,
     unpack_time_sync,
     unpack_time_sync_reply,
+    unpack_timed_h264_fragment,
+    unpack_timed_video_fec,
+    unpack_video_fec,
     unpack_video_feedback,
 )
 
@@ -139,6 +145,8 @@ class MicrophonePacketTests(unittest.TestCase):
         self.assertEqual(CAPABILITY_VIDEO_FEEDBACK, 1 << 2)
         self.assertEqual(CAPABILITY_H264, 1 << 3)
         self.assertEqual(CAPABILITY_AUDIO_DOWNLINK, 1 << 4)
+        self.assertEqual(CAPABILITY_VIDEO_FEC, 1 << 5)
+        self.assertEqual(CAPABILITY_VIDEO_STAGE_TIMING, 1 << 6)
         self.assertEqual(PacketType.MIC_START, 22)
         self.assertEqual(PacketType.MIC_DATA, 23)
         self.assertEqual(PacketType.MIC_STOP, 24)
@@ -147,6 +155,9 @@ class MicrophonePacketTests(unittest.TestCase):
         self.assertEqual(PacketType.VIDEO_H264, 27)
         self.assertEqual(PacketType.KEYFRAME_REQUEST, 28)
         self.assertEqual(PacketType.AUDIO_DATA, 29)
+        self.assertEqual(PacketType.VIDEO_FEC, 32)
+        self.assertEqual(PacketType.VIDEO_H264_TIMED, 33)
+        self.assertEqual(PacketType.VIDEO_FEC_TIMED, 34)
 
     def test_audio_downlink_packet_round_trip(self):
         pcm = bytes(index % 251 for index in range(MIC_PCM_BYTES))
@@ -276,6 +287,137 @@ class MicrophonePacketTests(unittest.TestCase):
 
 
 class VideoTests(unittest.TestCase):
+    def test_timed_h264_fec_carries_encode_timestamp(self):
+        capture_ns = 1_000_000
+        encoded_ns = 1_012_000
+        access_unit = bytes(range(251)) * 30
+        packets = packetize_h264_with_fec(
+            7,
+            20,
+            400,
+            capture_ns,
+            access_unit,
+            True,
+            datagram_bytes=700,
+            fec_group_size=4,
+            encoded_timestamp_ns=encoded_ns,
+        )
+
+        saw_data = False
+        saw_fec = False
+        for raw, reserves_packet_id in packets:
+            packet = unpack_packet(raw)
+            if packet.kind == PacketType.VIDEO_H264_TIMED:
+                values = unpack_timed_h264_fragment(packet.payload)
+                self.assertEqual(values[4:6], (capture_ns, encoded_ns))
+                self.assertTrue(reserves_packet_id)
+                saw_data = True
+            else:
+                self.assertEqual(packet.kind, PacketType.VIDEO_FEC_TIMED)
+                values = unpack_timed_video_fec(packet.payload)
+                self.assertEqual(values[6:8], (capture_ns, encoded_ns))
+                self.assertFalse(reserves_packet_id)
+                saw_fec = True
+        self.assertTrue(saw_data)
+        self.assertTrue(saw_fec)
+
+    def test_h264_fec_recovers_one_missing_packet_per_group(self):
+        access_unit = bytes(range(251)) * 30
+        packets = packetize_h264_with_fec(
+            7,
+            21,
+            500,
+            123_000,
+            access_unit,
+            False,
+            datagram_bytes=700,
+            fec_group_size=4,
+        )
+        self.assertTrue(all(len(raw) <= 700 for raw, _ in packets))
+        reassembler = VideoReassembler()
+        completed = None
+        dropped_groups: set[int] = set()
+        for raw, reserves_packet_id in packets:
+            packet = unpack_packet(raw)
+            if packet.kind == PacketType.VIDEO_H264:
+                frame_id, _, index, count, _, _, chunk = unpack_h264_fragment(
+                    packet.payload
+                )
+                group = index // 4
+                if group not in dropped_groups:
+                    dropped_groups.add(group)
+                    continue
+                completed = completed or reassembler.add(
+                    frame_id,
+                    index,
+                    count,
+                    chunk,
+                )
+                self.assertTrue(reserves_packet_id)
+            else:
+                self.assertEqual(packet.kind, PacketType.VIDEO_FEC)
+                self.assertFalse(reserves_packet_id)
+                (
+                    frame_id,
+                    _,
+                    frame_bytes,
+                    group_start,
+                    group_count,
+                    chunk_size,
+                    _,
+                    _,
+                    parity,
+                ) = unpack_video_fec(packet.payload)
+                completed = completed or reassembler.add_fec(
+                    frame_id,
+                    frame_bytes,
+                    group_start,
+                    group_count,
+                    chunk_size,
+                    parity,
+                )
+        self.assertEqual(completed, access_unit)
+
+    def test_h264_fec_does_not_hide_two_losses_in_one_group(self):
+        access_unit = b"z" * 4000
+        packets = packetize_h264_with_fec(
+            7,
+            22,
+            900,
+            456_000,
+            access_unit,
+            True,
+            datagram_bytes=700,
+            fec_group_size=4,
+        )
+        reassembler = VideoReassembler()
+        completed = None
+        for raw, _ in packets:
+            packet = unpack_packet(raw)
+            if packet.kind == PacketType.VIDEO_H264:
+                frame_id, _, index, count, _, _, chunk = unpack_h264_fragment(
+                    packet.payload
+                )
+                if index in (0, 1):
+                    continue
+                completed = completed or reassembler.add(
+                    frame_id,
+                    index,
+                    count,
+                    chunk,
+                )
+            else:
+                values = unpack_video_fec(packet.payload)
+                completed = completed or reassembler.add_fec(
+                    values[0],
+                    values[2],
+                    values[3],
+                    values[4],
+                    values[5],
+                    values[8],
+                )
+        self.assertIsNone(completed)
+
     def test_h264_fragment_metadata_and_reassembly(self):
         access_unit = b"\x00\x00\x00\x01\x65" + bytes(range(251)) * 20
         capture_timestamp_ns = 8_765_432_100

@@ -16,6 +16,7 @@ import qdarktheme
 import win32api
 import win32con
 import yaml
+from d3d11_presenter import D3D11TexturePresenter
 from loguru import logger
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QIcon, QImage, QPainter
@@ -49,6 +50,8 @@ def format_network_status(
     network_ms: float | None,
     frame_ms: float | None,
     loss_percent: float | None,
+    fps: float | None = None,
+    bandwidth_mbps: float | None = None,
 ) -> str:
     def milliseconds(value: float | None) -> str:
         if value is None or not math.isfinite(value):
@@ -60,9 +63,16 @@ def format_network_status(
         if loss_percent is None or not math.isfinite(loss_percent)
         else f"{max(0.0, min(loss_percent, 100.0)):.1f}%"
     )
+    def rate(value: float | None) -> str:
+        if value is None or not math.isfinite(value):
+            return "--"
+        return f"{max(0.0, value):.1f}"
+
     return (
         f"ms: {milliseconds(network_ms)}  "
         f"ms frm: {milliseconds(frame_ms)}  "
+        f"FPS: {rate(fps)}  "
+        f"带宽: {rate(bandwidth_mbps)} Mbps  "
         f"loss: {loss}"
     )
 
@@ -330,23 +340,41 @@ class RemoteVideoWidget(QWidget):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.image = QImage()
+        self.source_size = QSize()
+        self.d3d_active = False
         self.message = "未连接"
+
+    @property
+    def is_ready(self) -> bool:
+        return self.d3d_active or not self.image.isNull()
 
     def set_frame(self, image: QImage) -> None:
         self.image = QImage(image)
+        self.source_size = image.size()
+        self.d3d_active = False
         self.message = ""
         self.update()
 
+    def set_d3d_frame_size(self, width: int, height: int) -> None:
+        self.image = QImage()
+        self.source_size = QSize(width, height)
+        self.d3d_active = True
+        self.message = ""
+
     def clear_frame(self, message: str = "未连接") -> None:
         self.image = QImage()
+        self.source_size = QSize()
+        self.d3d_active = False
         self.message = message
         self.update()
 
     def content_rect(self) -> QRectF:
-        if self.image.isNull() or self.width() <= 0 or self.height() <= 0:
+        if self.source_size.isEmpty() or self.width() <= 0 or self.height() <= 0:
             return QRectF(self.rect())
-        image_ratio = self.image.width() / self.image.height()
+        image_ratio = self.source_size.width() / self.source_size.height()
         widget_ratio = self.width() / self.height()
         if widget_ratio > image_ratio:
             height = float(self.height())
@@ -375,6 +403,8 @@ class RemoteVideoWidget(QWidget):
         }.get(button, 0)
 
     def paintEvent(self, _event) -> None:
+        if self.d3d_active:
+            return
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
         if not self.image.isNull():
@@ -490,10 +520,12 @@ class RemoteClientWindow(QMainWindow):
         )
 
         self.h264_decoder = LatestH264Decoder(self)
-        self.h264_decoder.decoded.connect(self._frame_decoded)
+        self.h264_decoder.frameAvailable.connect(self._frame_available)
         self.h264_decoder.decodingError.connect(
             lambda message: logger.warning(message)
         )
+        self.d3d11_presenter: D3D11TexturePresenter | None = None
+        self._d3d11_attempted = False
         self.h264_decoder.keyframeRequired.connect(self.client.request_keyframe)
         self.client.h264StreamInterrupted.connect(self.h264_decoder.clear)
         self.h264_decoder.start()
@@ -512,12 +544,19 @@ class RemoteClientWindow(QMainWindow):
         self.relative_dy = 0.0
         self.rtt_ms: float | None = None
         self.frame_delay_ms: float | None = None
+        self.encode_delay_ms: float | None = None
+        self.send_delay_ms: float | None = None
+        self.decode_delay_ms: float | None = None
+        self.display_delay_ms: float | None = None
         self.loss_percent: float | None = None
         self.source_width = 0
         self.source_height = 0
         self.negotiated_fps = 0
         self.frame_times = deque(maxlen=120)
+        self._bandwidth_sample_time = time.monotonic()
+        self._bandwidth_sample_bytes = self.client.received_bytes
         self.last_frame_received = 0.0
+        self.video_recovery_active = False
         self.hook_active = False
         self.hook_pressed_keys: set[int] = set()
         self._local_screenshot_trigger = False
@@ -557,6 +596,19 @@ class RemoteClientWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self.connect_to(*initial_connection))
         else:
             QTimer.singleShot(0, self.show_connect_dialog)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._d3d11_attempted:
+            return
+        self._d3d11_attempted = True
+        try:
+            presenter = D3D11TexturePresenter(int(self.video.winId()))
+        except RuntimeError as error:
+            logger.info(f"D3D11 零拷贝不可用，使用兼容显示：{error}")
+            return
+        self.d3d11_presenter = presenter
+        self.h264_decoder.set_texture_presenter(presenter)
 
     def _load_keyboard_map(self) -> dict[int, int]:
         candidates = (
@@ -648,6 +700,9 @@ class RemoteClientWindow(QMainWindow):
         self.network_status_label.setToolTip(
             "ms：网络往返延迟\n"
             "ms frm：从主机采集到客户端显示的帧延迟\n"
+            "FPS：最近 1 秒实际呈现的视频帧数\n"
+            "带宽：实际接收速率，含视频、音频和丢包保护；"
+            "不含 IP/UDP 头及 Tailscale 封装，不代表可用带宽\n"
             "loss：最近 5 秒的视频 UDP 丢包率（旧版主机按视频帧估算）"
         )
         self.status_lock_button = StatusButton("lock", "锁定被控设备", self)
@@ -685,7 +740,7 @@ class RemoteClientWindow(QMainWindow):
 
     def _refresh_status_buttons(self) -> None:
         connected = self.client.is_connected
-        video_ready = connected and not self.video.image.isNull()
+        video_ready = connected and self.video.is_ready
         hook_shown_enabled = (
             self.hook_active if self.input_captured else self.system_keyboard_hook
         )
@@ -887,6 +942,7 @@ class RemoteClientWindow(QMainWindow):
         self.h264_decoder.clear()
         self.frame_times.clear()
         self.last_frame_received = 0.0
+        self.video_recovery_active = False
         self._reset_network_metrics()
         self.video.clear_frame("正在连接…")
         self._refresh_status_buttons()
@@ -904,7 +960,7 @@ class RemoteClientWindow(QMainWindow):
     def _connection_changed(self, connected: bool, message: str) -> None:
         self.statusBar().showMessage(message)
         if connected:
-            if self.video.image.isNull():
+            if not self.video.is_ready:
                 self.video.clear_frame("已连接，等待远程画面…")
         else:
             self.remote_audio_player.stop()
@@ -916,6 +972,7 @@ class RemoteClientWindow(QMainWindow):
             self.h264_decoder.clear()
             self.frame_times.clear()
             self.last_frame_received = 0.0
+            self.video_recovery_active = False
             self._reset_network_metrics()
             self.video.clear_frame(message)
         self._update_title()
@@ -935,37 +992,80 @@ class RemoteClientWindow(QMainWindow):
         self,
         access_unit: bytes,
         capture_timestamp_ns: int,
+        encoded_timestamp_ns: int,
+        received_timestamp_ns: int,
         keyframe: bool,
     ) -> None:
         self.last_frame_received = time.monotonic()
+        if self.video_recovery_active:
+            self.video_recovery_active = False
+            self.statusBar().showMessage("视频流已恢复", 2000)
         self.h264_decoder.submit(
             access_unit,
             self.connection_generation,
             capture_timestamp_ns,
             keyframe,
+            encoded_timestamp_ns,
+            received_timestamp_ns,
         )
 
-    def _frame_decoded(
-        self,
-        image: QImage,
-        generation: int,
-        capture_timestamp_ns: int,
-    ) -> None:
+    def _frame_available(self) -> None:
+        latest = self.h264_decoder.take_latest_frame()
+        if latest is None:
+            return
+        (
+            image,
+            generation,
+            capture_timestamp_ns,
+            displayed_timestamp_ns,
+            width,
+            height,
+            backend,
+            encoded_timestamp_ns,
+            received_timestamp_ns,
+            decoded_timestamp_ns,
+        ) = latest
         if generation != self.connection_generation or not self.client.is_connected:
             return
+        self.source_width = width
+        self.source_height = height
+        if backend == "d3d11":
+            self.video.set_d3d_frame_size(width, height)
+        elif image is not None:
+            self.video.set_frame(image)
+            displayed_timestamp_ns = time.monotonic_ns()
         measured_delay = self.client.frame_delay_ms(
             capture_timestamp_ns,
-            time.monotonic_ns(),
+            displayed_timestamp_ns,
         )
         if measured_delay is not None:
-            self.frame_delay_ms = (
-                measured_delay
-                if self.frame_delay_ms is None
-                else self.frame_delay_ms * 0.75 + measured_delay * 0.25
+            self.frame_delay_ms = self._smooth_delay(
+                self.frame_delay_ms,
+                measured_delay,
             )
-        self.source_width = image.width()
-        self.source_height = image.height()
-        self.video.set_frame(image)
+        stage_values = self.client.video_stage_delays_ms(
+            capture_timestamp_ns,
+            encoded_timestamp_ns,
+            received_timestamp_ns,
+            decoded_timestamp_ns,
+            displayed_timestamp_ns,
+        )
+        for attribute, sample in zip(
+            (
+                "encode_delay_ms",
+                "send_delay_ms",
+                "decode_delay_ms",
+                "display_delay_ms",
+            ),
+            stage_values,
+            strict=True,
+        ):
+            if sample is not None:
+                setattr(
+                    self,
+                    attribute,
+                    self._smooth_delay(getattr(self, attribute), sample),
+                )
         self.frame_times.append(time.monotonic())
         self._update_title()
         self._refresh_status_buttons()
@@ -977,42 +1077,67 @@ class RemoteClientWindow(QMainWindow):
     def _packet_loss_changed(self, loss_percent: float) -> None:
         self.loss_percent = None if loss_percent < 0 else loss_percent
 
+    @staticmethod
+    def _smooth_delay(current: float | None, sample: float) -> float:
+        return sample if current is None else current * 0.75 + sample * 0.25
+
     def _check_video_freshness(self) -> None:
+        now = time.monotonic()
         if (
             self.client.is_connected
             and self.last_frame_received
-            and time.monotonic() - self.last_frame_received > 2.0
-            and not self.video.image.isNull()
+            and now - self.last_frame_received > 2.0
+            and self.video.is_ready
+            and not self.video_recovery_active
         ):
             self.release_input()
             self.h264_decoder.clear()
             self.client.request_keyframe()
-            self.frame_delay_ms = None
-            self.video.clear_frame("视频流已中断，等待视频源恢复…")
-            self._refresh_status_buttons()
+            self.video_recovery_active = True
+            # Preserve the last good frame while a fresh IDR is requested.
+            # Clearing it after only two seconds made brief packet loss look
+            # like a complete video-source disconnect and repeatedly reset
+            # the decoder during recovery.
+            self.statusBar().showMessage("视频流暂时停顿，正在请求关键帧恢复…")
         self._update_network_status()
 
     def _reset_network_metrics(self) -> None:
+        self._bandwidth_sample_time = time.monotonic()
+        self._bandwidth_sample_bytes = self.client.received_bytes
         self.rtt_ms = None
         self.frame_delay_ms = None
+        self.encode_delay_ms = None
+        self.send_delay_ms = None
+        self.decode_delay_ms = None
+        self.display_delay_ms = None
         self.loss_percent = None
         if hasattr(self, "network_status_label"):
             self._update_network_status()
 
     def _update_network_status(self) -> None:
+        now = time.monotonic()
+        elapsed = now - self._bandwidth_sample_time
+        received_bytes = self.client.received_bytes
+        bandwidth_mbps = (
+            max(0, received_bytes - self._bandwidth_sample_bytes) * 8 / elapsed / 1_000_000
+            if elapsed > 0 else 0.0
+        )
+        self._bandwidth_sample_time = now
+        self._bandwidth_sample_bytes = received_bytes
+        connected = self.client.is_connected
         self.network_status_label.setText(
             format_network_status(
                 self.rtt_ms,
                 self.frame_delay_ms,
                 self.loss_percent,
+                self._measured_fps() if connected else None,
+                bandwidth_mbps if connected else None,
             )
         )
 
     def _measured_fps(self) -> float:
-        if len(self.frame_times) < 2:
-            return 0.0
-        elapsed = self.frame_times[-1] - self.frame_times[0]
-        return (len(self.frame_times) - 1) / elapsed if elapsed > 0 else 0.0
+        now = time.monotonic()
+        return float(sum(now - 1.0 < timestamp <= now for timestamp in self.frame_times))
 
     def _update_title(self) -> None:
         if not self.client.is_connected:
@@ -1075,7 +1200,7 @@ class RemoteClientWindow(QMainWindow):
             self.capture_input()
 
     def capture_input(self) -> None:
-        if not self.client.is_connected or self.video.image.isNull():
+        if not self.client.is_connected or not self.video.is_ready:
             self.statusBar().showMessage("连接并收到画面后才能捕获输入", 3000)
             return
         if self.input_captured:
@@ -1084,8 +1209,10 @@ class RemoteClientWindow(QMainWindow):
         self.video.setFocus(Qt.FocusReason.MouseFocusReason)
         if self.system_keyboard_hook:
             self._set_keyboard_hook(True)
-        if self.relative_mouse or self.isFullScreen():
+        if self.relative_mouse:
             self.video.setCursor(Qt.CursorShape.BlankCursor)
+        else:
+            self.video.setCursor(Qt.CursorShape.ArrowCursor)
         if self.relative_mouse:
             self._recenter_cursor()
         self.statusBar().showMessage(
@@ -1104,10 +1231,7 @@ class RemoteClientWindow(QMainWindow):
         self.pending_mouse = False
         if was_captured:
             self._set_keyboard_hook(False)
-        if self.isFullScreen():
-            self.video.setCursor(Qt.CursorShape.BlankCursor)
-        else:
-            self.video.unsetCursor()
+        self.video.unsetCursor()
         self.client.release_all()
         self._refresh_status_buttons()
 
@@ -1169,8 +1293,10 @@ class RemoteClientWindow(QMainWindow):
         self.statusBar().hide()
         if auto_capture and not self.input_captured:
             self.capture_input()
-        elif self.relative_mouse or self.isFullScreen():
+        elif self.input_captured and self.relative_mouse:
             self.video.setCursor(Qt.CursorShape.BlankCursor)
+        else:
+            self.video.setCursor(Qt.CursorShape.ArrowCursor)
 
     def _show_fullscreen_hotspot(self) -> None:
         self.fullscreen_hotspot_timer.stop()
@@ -1198,7 +1324,7 @@ class RemoteClientWindow(QMainWindow):
         if self.input_captured:
             self.video.setCursor(
                 Qt.CursorShape.BlankCursor
-                if enabled or self.isFullScreen()
+                if enabled
                 else Qt.CursorShape.ArrowCursor
             )
             if enabled:
@@ -1414,7 +1540,11 @@ class RemoteClientWindow(QMainWindow):
             self.showFullScreen()
             self.menuBar().hide()
             self.statusBar().hide()
-            self.video.setCursor(Qt.CursorShape.BlankCursor)
+            self.video.setCursor(
+                Qt.CursorShape.BlankCursor
+                if self.input_captured and self.relative_mouse
+                else Qt.CursorShape.ArrowCursor
+            )
             QTimer.singleShot(0, self._capture_fullscreen_pointer)
 
     def _capture_fullscreen_pointer(self) -> None:
@@ -1442,6 +1572,8 @@ class RemoteClientWindow(QMainWindow):
         self.video_watchdog.stop()
         self.client.close()
         self.h264_decoder.stop()
+        if self.d3d11_presenter is not None:
+            self.d3d11_presenter.close()
         super().closeEvent(event)
 
 

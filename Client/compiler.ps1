@@ -21,6 +21,9 @@ $python = Join-Path $projectRoot ".venv\Scripts\python.exe"
 $outputDir = Join-Path $clientRoot "build_console"
 $releaseDir = Join-Path $clientRoot "Mini-KVM-Client"
 $iconFile = Join-Path $clientRoot "icons\icon.ico"
+$nativeRendererSource = Join-Path $clientRoot "native\d3d11_video_renderer.cpp"
+$nativeRendererDll = Join-Path $clientRoot "native\d3d11_video_renderer.dll"
+$nuitkaPackageConfig = Join-Path $clientRoot "nuitka-package.config.yml"
 $dataDir = Join-Path $clientRoot "Data"
 $translationFiles = @(
     (Join-Path $clientRoot "trans_cn.qm"),
@@ -42,6 +45,53 @@ function Invoke-Nuitka {
     return $LASTEXITCODE
 }
 
+function Build-D3D11Renderer {
+    $compiler = Get-Command "g++.exe" -ErrorAction SilentlyContinue
+    if ($null -eq $compiler) {
+        $nuitkaCompilerRoot = Join-Path $env:LOCALAPPDATA "Nuitka\Nuitka\Cache\downloads\gcc"
+        if (Test-Path -LiteralPath $nuitkaCompilerRoot) {
+            $compiler = Get-ChildItem -LiteralPath $nuitkaCompilerRoot -Recurse -Filter "g++.exe" |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+        }
+    }
+    if ($null -eq $compiler) {
+        if (Test-Path -LiteralPath $nativeRendererDll) {
+            Write-BuildOutput "C++ compiler unavailable; using existing D3D11 renderer"
+            return
+        }
+        throw "A MinGW g++.exe is required to build the D3D11 remote renderer. Run one Nuitka build to install its compiler cache."
+    }
+    if (
+        (Test-Path -LiteralPath $nativeRendererDll) -and
+        (Get-Item -LiteralPath $nativeRendererDll).LastWriteTimeUtc -ge
+            (Get-Item -LiteralPath $nativeRendererSource).LastWriteTimeUtc
+    ) {
+        Write-BuildOutput "D3D11 renderer is up to date"
+        return
+    }
+    Write-BuildOutput "Building native D3D11 renderer"
+    $compilerPath = if ($compiler.PSObject.Properties.Name -contains "Source") {
+        $compiler.Source
+    } else {
+        $compiler.FullName
+    }
+    & $compilerPath @(
+        "-std=c++17"
+        "-O2"
+        "-shared"
+        "-static"
+        "-o"
+        $nativeRendererDll
+        $nativeRendererSource
+        "-ld3d11"
+        "-ldxgi"
+    )
+    if ($LASTEXITCODE -ne 0) {
+        throw "D3D11 renderer build failed with exit code $LASTEXITCODE"
+    }
+}
+
 Write-BuildOutput "Build started"
 $locationPushed = $false
 $buildHost = $Target -in @("all", "host")
@@ -60,7 +110,12 @@ try {
         throw "Python environment not found: $python"
     }
 
-    foreach ($path in @($iconFile, $dataDir) + $translationFiles) {
+    $requiredPaths = @($iconFile, $dataDir) + $translationFiles
+    if ($buildRemote) {
+        $requiredPaths += $nativeRendererSource
+        $requiredPaths += $nuitkaPackageConfig
+    }
+    foreach ($path in $requiredPaths) {
         if (-not (Test-Path -LiteralPath $path)) {
             throw "Required build asset not found: $path"
         }
@@ -153,6 +208,7 @@ try {
         "--include-data-files=$($hookExtension.FullName)=$($hookExtension.Name)"
         "--include-data-files=trans_cn.qm=trans_cn.qm"
         "--include-data-files=qtbase_cn.qm=qtbase_cn.qm"
+        "--user-package-configuration-file=$nuitkaPackageConfig"
         "--include-qt-plugins=imageformats"
         "--include-qt-plugins=multimedia"
         "--no-prefer-source-code"
@@ -173,6 +229,7 @@ try {
         $remoteNuitkaArgs += "--remove-output"
     }
     if ($buildRemote) {
+        Build-D3D11Renderer
         $remoteNuitkaExitCode = Invoke-Nuitka $remoteNuitkaArgs
         if ($remoteNuitkaExitCode -ne 0) {
             throw "Remote client build failed with exit code $remoteNuitkaExitCode"

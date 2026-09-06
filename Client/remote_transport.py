@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import secrets
+import socket as native_socket
 import sys
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
+from typing import Any
 
 import av
 from av.codec.context import Flags
 from av.codec.hwaccel import HWAccel
+from av.video.frame import PictureType
 from loguru import logger
 from PySide6.QtCore import (
     QByteArray,
@@ -29,12 +32,13 @@ from remote_protocol import (
     CAPABILITY_AUDIO_DOWNLINK,
     CAPABILITY_H264,
     CAPABILITY_MICROPHONE_UPLINK,
+    CAPABILITY_VIDEO_FEC,
     CAPABILITY_VIDEO_FEEDBACK,
+    CAPABILITY_VIDEO_STAGE_TIMING,
     MAX_FRAME_BYTES,
     PacketType,
     ProtocolError,
     VideoReassembler,
-    fragment_h264,
     pack_audio_data,
     pack_capabilities,
     pack_hello,
@@ -52,6 +56,7 @@ from remote_protocol import (
     pack_time_sync_reply,
     pack_video_feedback,
     pack_welcome,
+    packetize_h264_with_fec,
     sequence_is_newer,
     unpack_audio_data,
     unpack_capabilities,
@@ -69,6 +74,9 @@ from remote_protocol import (
     unpack_sequence,
     unpack_time_sync,
     unpack_time_sync_reply,
+    unpack_timed_h264_fragment,
+    unpack_timed_video_fec,
+    unpack_video_fec,
     unpack_video_feedback,
     unpack_welcome,
 )
@@ -78,9 +86,13 @@ from remote_protocol import (
 # the short reference chain and resume from a fresh IDR instead of allowing an
 # interactive session to drift hundreds of milliseconds into the past.
 MAX_PENDING_H264_FRAMES = 2
-# The decoder remains tightly bounded, while the network sender needs enough
-# room to finish a temporarily large IDR produced by a high-motion scene.
+# Keep at most the frame being sent plus one encoded frame.  A longer H.264
+# reference chain is valid but no longer interactive, so recover with an IDR.
 MAX_PENDING_H264_SEND_FRAMES = 4
+# The encoder controls average bandwidth.  The packet pacer may transmit each
+# completed frame faster than that average so frames do not spend an entire
+# frame interval being serialized into UDP datagrams.
+VIDEO_PACING_BURST_MULTIPLIER = 4.0
 MAX_DATAGRAMS_PER_READ = 64
 CONNECTION_TIMEOUT_SECONDS = 6.0
 
@@ -105,6 +117,22 @@ class Nv12FrameData:
     y_stride: int
     uv_plane: bytes
     uv_stride: int
+
+
+@dataclass(frozen=True)
+class QueuedVideoDatagram:
+    data: bytes
+    reserves_packet_id: bool
+
+
+@dataclass(frozen=True)
+class EncodedVideoFrame:
+    access_unit: bytes
+    width: int
+    height: int
+    capture_timestamp_ns: int
+    encoded_timestamp_ns: int
+    keyframe: bool
 
 
 def nv12_data_from_video_frame(frame: QVideoFrame) -> Nv12FrameData | None:
@@ -169,12 +197,28 @@ class AdaptiveVideoBitrate:
         self.enabled = bool(enabled)
         self.target_bps = maximum
         self.base_rtt_ms: float | None = None
+        self.base_frame_ms: float | None = None
+        self.smoothed_loss = 0.0
+        self.smoothed_queue_ms = 0.0
         self.good_samples = 0
 
     def reset(self) -> None:
         self.target_bps = self.maximum_bps
         self.base_rtt_ms = None
+        self.base_frame_ms = None
+        self.smoothed_loss = 0.0
+        self.smoothed_queue_ms = 0.0
         self.good_samples = 0
+
+    def fec_group_size(self) -> int:
+        """Return data packets protected by one XOR parity packet."""
+        if not self.enabled:
+            return 12
+        if self.smoothed_loss >= 5.0:
+            return 4
+        if self.smoothed_loss >= 1.5:
+            return 8
+        return 12
 
     def update(
         self,
@@ -198,11 +242,46 @@ class AdaptiveVideoBitrate:
             else 0.0
         )
         loss = max(0.0, loss_percent or 0.0)
-        # Frame delay also contains capture/encode/decode/display time, so use
-        # only RTT queue growth and packet loss as network-congestion signals.
-        severe = loss >= 12.0 or queue_ms >= 300.0
-        congested = loss >= 4.0 or queue_ms >= 120.0
-        good = loss < 1.5 and queue_ms < 60.0
+        if frame_ms is not None and frame_ms >= 0:
+            self.base_frame_ms = (
+                frame_ms
+                if self.base_frame_ms is None
+                else min(self.base_frame_ms, frame_ms)
+            )
+        frame_queue_ms = (
+            max(0.0, frame_ms - self.base_frame_ms)
+            if frame_ms is not None and self.base_frame_ms is not None
+            else 0.0
+        )
+        self.smoothed_loss = self.smoothed_loss * 0.7 + loss * 0.3
+        observed_queue_ms = max(queue_ms, frame_queue_ms)
+        self.smoothed_queue_ms = (
+            self.smoothed_queue_ms * 0.65 + observed_queue_ms * 0.35
+        )
+        # Frame delay includes fixed codec/display cost, so only growth above
+        # the best observed frame delay is treated as congestion.
+        severe = (
+            loss >= 12.0
+            or queue_ms >= 300.0
+            or frame_queue_ms >= 300.0
+            or self.smoothed_queue_ms >= 220.0
+        )
+        congested = (
+            loss >= 4.0
+            or self.smoothed_loss >= 3.0
+            or queue_ms >= 120.0
+            or frame_queue_ms >= 140.0
+            or (
+                self.smoothed_queue_ms >= 100.0
+                and observed_queue_ms >= 60.0
+            )
+        )
+        good = (
+            loss < 1.5
+            and self.smoothed_loss < 1.5
+            and queue_ms < 60.0
+            and frame_queue_ms < 70.0
+        )
 
         if severe:
             self.target_bps = max(self.minimum_bps, self.target_bps * 0.65)
@@ -329,7 +408,7 @@ def _h264_access_unit_is_keyframe(access_unit: bytes) -> bool:
 class LatestH264Encoder(QThread):
     """Persistent low-latency H.264 encoder, preferring AMD AMF hardware."""
 
-    encoded = Signal(bytes, int, int, object, bool)
+    encoded = Signal(bytes, int, int, object, bool, object)
     streamReset = Signal()
     backendChanged = Signal(str)
     encodingError = Signal(str)
@@ -346,6 +425,7 @@ class LatestH264Encoder(QThread):
         self._pending: tuple[Nv12FrameData, int] | None = None
         self._bitrate_bps = max(1_000_000, int(float(bitrate_mbps) * 1_000_000))
         self._reconfigure = True
+        self._force_next_keyframe = False
         self._stopping = False
 
     def submit(self, frame: Nv12FrameData, capture_timestamp_ns: int) -> None:
@@ -365,7 +445,7 @@ class LatestH264Encoder(QThread):
 
     def force_keyframe(self) -> None:
         with self._condition:
-            self._reconfigure = True
+            self._force_next_keyframe = True
             self._condition.notify()
 
     def stop(self) -> None:
@@ -387,9 +467,10 @@ class LatestH264Encoder(QThread):
             codec.time_base = Fraction(1, self.fps)
             codec.framerate = Fraction(self.fps, 1)
             codec.bit_rate = bitrate_bps
-            # Refresh twice per second so an unrecoverable UDP loss cannot
-            # damage the inter-frame reference chain for a full second.
-            gop_size = max(1, self.fps // 2)
+            # Routine IDRs are substantially larger than P frames.  Keep them
+            # infrequent during high-motion desktop updates; packet loss still
+            # requests an immediate IDR through force_keyframe().
+            gop_size = max(1, self.fps * 2)
             codec.gop_size = gop_size
             codec.max_b_frames = 0
             # FFmpeg's AMF wrapper otherwise deliberately keeps one submitted
@@ -406,6 +487,7 @@ class LatestH264Encoder(QThread):
                 "frame_skipping": "true",
                 "header_spacing": str(gop_size),
                 "async_depth": "1",
+                "forced_idr": "true",
             }
             codec.open()
         except Exception as error:
@@ -430,6 +512,8 @@ class LatestH264Encoder(QThread):
                 bitrate_bps = self._bitrate_bps
                 reconfigure = self._reconfigure
                 self._reconfigure = False
+                force_keyframe = self._force_next_keyframe
+                self._force_next_keyframe = False
             if pending is None:
                 continue
             source, capture_timestamp_ns = pending
@@ -472,6 +556,8 @@ class LatestH264Encoder(QThread):
                 )
                 video_frame.pts = pts
                 video_frame.time_base = Fraction(1, self.fps)
+                if force_keyframe:
+                    video_frame.pict_type = PictureType.I
                 timestamps[pts] = capture_timestamp_ns
                 pts += 1
                 for packet in codec.encode(video_frame):
@@ -488,6 +574,7 @@ class LatestH264Encoder(QThread):
                         timestamp_ns,
                         bool(packet.is_keyframe)
                         or _h264_access_unit_is_keyframe(encoded_packet),
+                        time.monotonic_ns(),
                     )
             except Exception as error:  # noqa: BLE001 -- native codec boundary.
                 self.encodingError.emit(f"H.264 编码失败：{error}")
@@ -497,17 +584,69 @@ class LatestH264Encoder(QThread):
 class LatestH264Decoder(QThread):
     """Decode an H.264 stream with bounded backlog and keyframe recovery."""
 
-    decoded = Signal(QImage, int, object)
+    frameAvailable = Signal()
     decodingError = Signal(str)
     keyframeRequired = Signal()
+    backendChanged = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._condition = threading.Condition()
-        self._pending: deque[tuple[bytes, int, int, bool, int]] = deque()
+        self._pending: deque[tuple[bytes, int, int, bool, int, int, int]] = deque()
         self._waiting_for_keyframe = True
         self._decoder_serial = 0
         self._stopping = False
+        self._presenter: Any | None = None
+        self._latest_frame: (
+            tuple[QImage | None, int, int, int, int, int, str, int, int, int]
+            | None
+        ) = None
+        self._frame_notification_pending = False
+
+    def set_texture_presenter(self, presenter: Any | None) -> None:
+        with self._condition:
+            self._presenter = presenter
+
+    def take_latest_frame(
+        self,
+    ) -> tuple[QImage | None, int, int, int, int, int, str, int, int, int] | None:
+        with self._condition:
+            latest = self._latest_frame
+            self._latest_frame = None
+            self._frame_notification_pending = False
+            return latest
+
+    def _publish_latest(
+        self,
+        image: QImage | None,
+        generation: int,
+        capture_timestamp_ns: int,
+        width: int,
+        height: int,
+        backend: str,
+        encoded_timestamp_ns: int = 0,
+        received_timestamp_ns: int = 0,
+        decoded_timestamp_ns: int = 0,
+    ) -> None:
+        notify = False
+        with self._condition:
+            self._latest_frame = (
+                image,
+                generation,
+                capture_timestamp_ns,
+                time.monotonic_ns(),
+                width,
+                height,
+                backend,
+                int(encoded_timestamp_ns),
+                int(received_timestamp_ns),
+                int(decoded_timestamp_ns),
+            )
+            if not self._frame_notification_pending:
+                self._frame_notification_pending = True
+                notify = True
+        if notify:
+            self.frameAvailable.emit()
 
     def submit(
         self,
@@ -515,6 +654,8 @@ class LatestH264Decoder(QThread):
         generation: int,
         capture_timestamp_ns: int,
         keyframe: bool,
+        encoded_timestamp_ns: int = 0,
+        received_timestamp_ns: int = 0,
     ) -> None:
         with self._condition:
             if keyframe:
@@ -535,6 +676,8 @@ class LatestH264Decoder(QThread):
                     int(generation),
                     int(capture_timestamp_ns),
                     bool(keyframe),
+                    int(encoded_timestamp_ns),
+                    int(received_timestamp_ns),
                     self._decoder_serial,
                 )
             )
@@ -543,6 +686,8 @@ class LatestH264Decoder(QThread):
     def clear(self) -> None:
         with self._condition:
             self._pending.clear()
+            self._latest_frame = None
+            self._frame_notification_pending = False
             self._waiting_for_keyframe = True
             self._decoder_serial += 1
 
@@ -550,19 +695,21 @@ class LatestH264Decoder(QThread):
         with self._condition:
             self._stopping = True
             self._pending.clear()
+            self._latest_frame = None
             self._condition.notify()
         if not self.wait(3000):
             logger.warning("Waiting for the H.264 decoder to finish")
             self.wait()
 
     @staticmethod
-    def _open_decoder():
+    def _open_decoder(hardware_owned: bool = False):
         hwaccel = None
         if sys.platform == "win32":
             try:
                 hwaccel = HWAccel(
                     device_type="d3d11va",
                     allow_software_fallback=True,
+                    is_hw_owned=hardware_owned,
                 )
             except Exception:  # noqa: BLE001 -- optional hardware backend.
                 hwaccel = None
@@ -579,18 +726,60 @@ class LatestH264Decoder(QThread):
                     self._condition.wait()
                 if self._stopping:
                     return
-                access_unit, generation, capture_timestamp_ns, _keyframe, serial = (
-                    self._pending.popleft()
-                )
+                (
+                    access_unit,
+                    generation,
+                    capture_timestamp_ns,
+                    _keyframe,
+                    encoded_timestamp_ns,
+                    received_timestamp_ns,
+                    serial,
+                ) = self._pending.popleft()
             try:
                 if decoder is None or serial != active_serial:
-                    decoder = self._open_decoder()
+                    with self._condition:
+                        presenter = self._presenter
+                    decoder = self._open_decoder(presenter is not None)
                     active_serial = serial
+                    self.backendChanged.emit(
+                        "D3D11 零拷贝" if presenter is not None else "兼容显示"
+                    )
                 decoded_frames = decoder.decode(av.Packet(access_unit))
                 for decoded_frame in decoded_frames:
+                    decoded_timestamp_ns = time.monotonic_ns()
                     with self._condition:
                         if serial != self._decoder_serial:
                             break
+                    with self._condition:
+                        presenter = self._presenter
+                    if (
+                        presenter is not None
+                        and decoded_frame.format.name == "d3d11"
+                    ):
+                        if presenter.present(decoded_frame):
+                            self._publish_latest(
+                                None,
+                                generation,
+                                capture_timestamp_ns,
+                                decoded_frame.width,
+                                decoded_frame.height,
+                                "d3d11",
+                                encoded_timestamp_ns,
+                                received_timestamp_ns,
+                                decoded_timestamp_ns,
+                            )
+                            continue
+                        if not presenter.last_error:
+                            # DXGI_PRESENT_DO_NOT_WAIT deliberately drops a
+                            # frame instead of queueing behind the display.
+                            continue
+                        self.decodingError.emit(
+                            f"D3D11 显示失败，已回退兼容显示：{presenter.last_error}"
+                        )
+                        with self._condition:
+                            if self._presenter is presenter:
+                                self._presenter = None
+                        self.backendChanged.emit("兼容显示")
                     bgra = decoded_frame.reformat(format="bgra")
                     plane = bgra.planes[0]
                     image = QImage(
@@ -603,10 +792,16 @@ class LatestH264Decoder(QThread):
                     with self._condition:
                         still_current = serial == self._decoder_serial
                     if still_current and not image.isNull():
-                        self.decoded.emit(
+                        self._publish_latest(
                             image,
                             generation,
                             capture_timestamp_ns,
+                            image.width(),
+                            image.height(),
+                            "qimage",
+                            encoded_timestamp_ns,
+                            received_timestamp_ns,
+                            decoded_timestamp_ns,
                         )
             except Exception as error:  # noqa: BLE001 -- native codec boundary.
                 decoder = None
@@ -616,6 +811,316 @@ class LatestH264Decoder(QThread):
                     self._decoder_serial += 1
                 self.decodingError.emit(f"H.264 解码失败：{error}")
                 self.keyframeRequired.emit()
+
+
+class DedicatedH264Sender(QThread):
+    """Packetize and send video without depending on the GUI event loop."""
+
+    keyframeRequested = Signal()
+    congestionDetected = Signal()
+    sendError = Signal(str)
+
+    def __init__(self, max_fps: int, datagram_bytes: int, parent=None):
+        super().__init__(parent)
+        self.max_fps = max(1, min(int(max_fps), 60))
+        self.datagram_bytes = max(512, min(int(datagram_bytes), 1400))
+        self._condition = threading.Condition()
+        self._pending: deque[EncodedVideoFrame] = deque()
+        self._socket_descriptor = -1
+        self._peer: tuple[str, int] | None = None
+        self._session = 0
+        self._capabilities = 0
+        self._fec_group_size = 0
+        self._target_bps = 12_000_000.0
+        self._generation = 0
+        self._waiting_for_keyframe = False
+        self._active = False
+        self._stopping = False
+        self._frame_id = 0
+        self._packet_id = 0
+        self._tokens = 0.0
+        self._token_updated = time.monotonic()
+
+    def configure(
+        self,
+        socket_descriptor: int,
+        peer_address: str | None,
+        peer_port: int,
+        session: int,
+        capabilities: int,
+        fec_group_size: int,
+        target_bps: float,
+    ) -> None:
+        with self._condition:
+            session_changed = int(session) != self._session
+            descriptor_changed = int(socket_descriptor) != self._socket_descriptor
+            self._socket_descriptor = int(socket_descriptor)
+            self._peer = (
+                (str(peer_address), int(peer_port))
+                if peer_address and peer_port > 0 and session
+                else None
+            )
+            self._session = int(session)
+            self._capabilities = int(capabilities)
+            self._fec_group_size = max(0, int(fec_group_size))
+            self._target_bps = max(1_000_000.0, float(target_bps))
+            if session_changed or descriptor_changed or self._peer is None:
+                self._pending.clear()
+                self._generation += 1
+                self._waiting_for_keyframe = False
+                self._active = False
+                self._frame_id = 0
+                self._packet_id = 0
+                self._tokens = 0.0
+                self._token_updated = time.monotonic()
+            self._condition.notify_all()
+
+    def submit(
+        self,
+        access_unit: bytes,
+        width: int,
+        height: int,
+        capture_timestamp_ns: int,
+        keyframe: bool,
+        encoded_timestamp_ns: int = 0,
+    ) -> None:
+        request_recovery = False
+        with self._condition:
+            if (
+                self._peer is None
+                or self._session == 0
+                or not self._capabilities & CAPABILITY_H264
+                or not access_unit
+                or len(access_unit) > MAX_FRAME_BYTES
+            ):
+                return
+            if encoded_timestamp_ns < capture_timestamp_ns:
+                encoded_timestamp_ns = time.monotonic_ns()
+            if self._waiting_for_keyframe and not keyframe:
+                return
+            if keyframe and self._waiting_for_keyframe:
+                # A requested IDR supersedes the damaged reference chain and
+                # must reach the network first.
+                self._pending.clear()
+                self._generation += 1
+                self._waiting_for_keyframe = False
+            elif keyframe:
+                self._waiting_for_keyframe = False
+            elif len(self._pending) >= MAX_PENDING_H264_SEND_FRAMES:
+                self._pending.clear()
+                self._generation += 1
+                self._waiting_for_keyframe = True
+                request_recovery = True
+            if not request_recovery:
+                self._pending.append(
+                    EncodedVideoFrame(
+                        bytes(access_unit),
+                        int(width),
+                        int(height),
+                        int(capture_timestamp_ns),
+                        int(encoded_timestamp_ns),
+                        bool(keyframe),
+                    )
+                )
+                self._condition.notify()
+        if request_recovery:
+            self.congestionDetected.emit()
+            self.keyframeRequested.emit()
+
+    def can_accept_capture(self) -> bool:
+        """Keep congestion upstream of the inter-frame encoder."""
+        with self._condition:
+            queued_frames = len(self._pending) + int(self._active)
+            return (
+                not self._stopping
+                and self._peer is not None
+                and bool(self._capabilities & CAPABILITY_H264)
+                and queued_frames < 2
+            )
+
+    def reset_stream(self) -> None:
+        with self._condition:
+            self._pending.clear()
+            self._generation += 1
+            self._waiting_for_keyframe = True
+            self._condition.notify_all()
+
+    def stop(self) -> None:
+        with self._condition:
+            self._stopping = True
+            self._pending.clear()
+            self._generation += 1
+            self._condition.notify_all()
+        if not self.wait(3000):
+            logger.warning("Waiting for the dedicated H.264 sender to finish")
+            self.wait()
+
+    def _take_frame(
+        self,
+    ) -> tuple[
+        EncodedVideoFrame,
+        int,
+        int,
+        tuple[str, int],
+        int,
+        int,
+        float,
+    ] | None:
+        with self._condition:
+            while not self._pending and not self._stopping:
+                self._condition.wait()
+            if self._stopping:
+                return None
+            frame = self._pending.popleft()
+            peer = self._peer
+            if peer is None or self._socket_descriptor < 0 or self._session == 0:
+                return None
+            self._active = True
+            return (
+                frame,
+                self._generation,
+                self._socket_descriptor,
+                peer,
+                self._session,
+                self._capabilities,
+                self._target_bps,
+            )
+
+    def _generation_is_current(self, generation: int, session: int) -> bool:
+        with self._condition:
+            return (
+                not self._stopping
+                and generation == self._generation
+                and session == self._session
+            )
+
+    def _finish_active_frame(self) -> None:
+        with self._condition:
+            self._active = False
+            self._condition.notify_all()
+
+    def _request_recovery(self, generation: int, session: int) -> None:
+        emit = False
+        with self._condition:
+            if generation == self._generation and session == self._session:
+                self._pending.clear()
+                self._generation += 1
+                self._waiting_for_keyframe = True
+                emit = True
+        if emit:
+            self.keyframeRequested.emit()
+
+    def run(self) -> None:
+        sender: native_socket.socket | None = None
+        active_descriptor = -1
+        try:
+            while True:
+                work = self._take_frame()
+                if work is None:
+                    with self._condition:
+                        if self._stopping:
+                            return
+                    continue
+                (
+                    frame,
+                    generation,
+                    descriptor,
+                    peer,
+                    session,
+                    capabilities,
+                    target_bps,
+                ) = work
+                if sender is None or descriptor != active_descriptor:
+                    if sender is not None:
+                        sender.detach()
+                    try:
+                        sender = native_socket.socket(fileno=descriptor)
+                        sender.setblocking(False)
+                    except OSError as error:
+                        sender = None
+                        active_descriptor = -1
+                        self.sendError.emit(f"无法复用 Host UDP 端口发送视频：{error}")
+                        self._request_recovery(generation, session)
+                        self._finish_active_frame()
+                        continue
+                    active_descriptor = descriptor
+                self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
+                try:
+                    packed = packetize_h264_with_fec(
+                        session,
+                        self._frame_id,
+                        self._packet_id,
+                        frame.capture_timestamp_ns,
+                        frame.access_unit,
+                        frame.keyframe,
+                        self.datagram_bytes,
+                        self._fec_group_size,
+                        (
+                            frame.encoded_timestamp_ns
+                            if capabilities & CAPABILITY_VIDEO_STAGE_TIMING
+                            else 0
+                        ),
+                    )
+                except ValueError as error:
+                    self.sendError.emit(f"远程视频帧无法分片：{error}")
+                    self._request_recovery(generation, session)
+                    self._finish_active_frame()
+                    continue
+                self._packet_id = (
+                    self._packet_id
+                    + sum(reserves_packet_id for _, reserves_packet_id in packed)
+                ) & 0xFFFFFFFF
+                pacing_bytes_per_second = (
+                    target_bps / 8.0 * VIDEO_PACING_BURST_MULTIPLIER
+                )
+                burst_bytes = max(
+                    float(self.datagram_bytes * 4),
+                    pacing_bytes_per_second * 0.01,
+                )
+                aborted = False
+                for datagram, _reserves_packet_id in packed:
+                    while True:
+                        if not self._generation_is_current(generation, session):
+                            aborted = True
+                            break
+                        now = time.monotonic()
+                        self._tokens = min(
+                            burst_bytes,
+                            self._tokens
+                            + max(0.0, now - self._token_updated)
+                            * pacing_bytes_per_second,
+                        )
+                        self._token_updated = now
+                        if self._tokens >= len(datagram):
+                            break
+                        wait_seconds = (
+                            len(datagram) - self._tokens
+                        ) / pacing_bytes_per_second
+                        time.sleep(min(0.002, max(0.0001, wait_seconds)))
+                    if aborted:
+                        break
+                    try:
+                        sender.sendto(datagram, peer)
+                        self._tokens -= len(datagram)
+                    except (BlockingIOError, InterruptedError):
+                        time.sleep(0.001)
+                        try:
+                            sender.sendto(datagram, peer)
+                            self._tokens -= len(datagram)
+                        except (BlockingIOError, InterruptedError):
+                            self._request_recovery(generation, session)
+                            aborted = True
+                            break
+                    except OSError as error:
+                        self.sendError.emit(f"远程视频 UDP 发送失败：{error}")
+                        self._request_recovery(generation, session)
+                        aborted = True
+                        break
+                self._finish_active_frame()
+        finally:
+            if sender is not None:
+                # QUdpSocket remains the owner of the underlying OS socket.
+                sender.detach()
 
 
 class RemoteHost(QObject):
@@ -676,15 +1181,26 @@ class RemoteHost(QObject):
             max_bitrate_mbps,
             adaptive_bitrate,
         )
-        self._video_packets: deque[bytes] = deque()
+        self._video_packets: deque[QueuedVideoDatagram] = deque()
         self._pending_h264_frames: deque[
-            tuple[bytes, int, int, int, bool]
+            tuple[bytes, int, int, int, int, bool]
         ] = deque()
         self._h264_recovery_pending = False
         self._last_sender_congestion = 0.0
+        self._active_video_started = 0.0
         self._video_tokens = 0.0
         self._video_token_updated = time.monotonic()
         self._last_reported_bitrate_mbps = self.video_rate.target_bps / 1_000_000.0
+        self.video_sender = DedicatedH264Sender(
+            self.max_fps,
+            self.datagram_bytes,
+            self,
+        )
+        self.video_sender.keyframeRequested.connect(self.keyframeRequested.emit)
+        self.video_sender.congestionDetected.connect(
+            self._back_off_for_sender_congestion
+        )
+        self.video_sender.sendError.connect(self.errorOccurred.emit)
         self.video_send_timer = QTimer(self)
         self.video_send_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.video_send_timer.setInterval(2)
@@ -702,9 +1218,19 @@ class RemoteHost(QObject):
     def has_client(self) -> bool:
         return self.session != 0 and self.peer_address is not None
 
+    def can_accept_video_frame(self) -> bool:
+        if self.video_sender.isRunning():
+            return self.video_sender.can_accept_capture()
+        return len(self._pending_h264_frames) < MAX_PENDING_H264_SEND_FRAMES
+
     @property
     def supported_capabilities(self) -> int:
-        capabilities = CAPABILITY_VIDEO_FEEDBACK | CAPABILITY_H264
+        capabilities = (
+            CAPABILITY_VIDEO_FEEDBACK
+            | CAPABILITY_H264
+            | CAPABILITY_VIDEO_FEC
+            | CAPABILITY_VIDEO_STAGE_TIMING
+        )
         if self.microphone_allowed:
             capabilities |= CAPABILITY_MICROPHONE_UPLINK
         if self.audio_allowed:
@@ -732,7 +1258,7 @@ class RemoteHost(QObject):
         )
         socket.setSocketOption(
             QAbstractSocket.SocketOption.SendBufferSizeSocketOption,
-            256 * 1024,
+            8 * 1024 * 1024,
         )
         if not socket.bind(bind_address, self.port):
             self.errorOccurred.emit(
@@ -742,6 +1268,16 @@ class RemoteHost(QObject):
             return False
         self.socket = socket
         socket.readyRead.connect(self._read_datagrams)
+        self.video_sender.configure(
+            int(socket.socketDescriptor()),
+            None,
+            0,
+            0,
+            0,
+            0,
+            self.video_rate.target_bps,
+        )
+        self.video_sender.start()
         self.watchdog.start()
         logger.info(f"Remote host listening on {self.listen_address}:{self.port}/UDP")
         return True
@@ -751,6 +1287,8 @@ class RemoteHost(QObject):
         self._clear_video_queue()
         self._drop_client("Remote host stopped")
         self._stop_microphone_stream()
+        if self.video_sender.isRunning():
+            self.video_sender.stop()
         socket = self.socket
         self.socket = None
         if socket is not None:
@@ -797,7 +1335,18 @@ class RemoteHost(QObject):
         height: int,
         capture_timestamp_ns: int,
         keyframe: bool,
+        encoded_timestamp_ns: int = 0,
     ) -> None:
+        if self.video_sender.isRunning():
+            self.video_sender.submit(
+                access_unit,
+                width,
+                height,
+                capture_timestamp_ns,
+                keyframe,
+                encoded_timestamp_ns,
+            )
+            return
         if not self.has_client or not (
             self.peer_capabilities & CAPABILITY_H264
         ):
@@ -805,6 +1354,8 @@ class RemoteHost(QObject):
         if not access_unit or len(access_unit) > MAX_FRAME_BYTES:
             logger.warning("Remote H.264 access unit is invalid or too large")
             return
+        if encoded_timestamp_ns < capture_timestamp_ns:
+            encoded_timestamp_ns = time.monotonic_ns()
         if self._h264_recovery_pending:
             if not keyframe:
                 return
@@ -814,14 +1365,25 @@ class RemoteHost(QObject):
             int(width),
             int(height),
             int(capture_timestamp_ns),
+            encoded_timestamp_ns,
             bool(keyframe),
         )
         if self._video_packets:
             # H.264 reference frames cannot be discarded after encoding.
-            if len(self._pending_h264_frames) >= MAX_PENDING_H264_SEND_FRAMES:
+            now = time.monotonic()
+            maximum_active_age = max(0.05, 2.0 / self.max_fps)
+            active_is_stale = (
+                self._active_video_started > 0.0
+                and now - self._active_video_started >= maximum_active_age
+            )
+            if (
+                active_is_stale
+                or len(self._pending_h264_frames)
+                >= MAX_PENDING_H264_SEND_FRAMES
+            ):
                 # Abandon the delayed reference chain and ask the encoder for
                 # a fresh IDR.  This turns congestion into a short freeze
-                # instead of one or two seconds of accumulated input lag.
+                # instead of accumulated input lag.
                 self._back_off_for_sender_congestion()
                 self._clear_video_queue()
                 self._h264_recovery_pending = True
@@ -831,19 +1393,58 @@ class RemoteHost(QObject):
             return
         self._start_video_frame(frame)
 
+    def _fec_group_size(self) -> int:
+        if not self.peer_capabilities & CAPABILITY_VIDEO_FEC:
+            return 0
+        if self.peer_address is not None and self.peer_address.isLoopback():
+            return 0
+        return self.video_rate.fec_group_size()
+
+    def _encoder_budget_bps(self) -> float:
+        group_size = self._fec_group_size()
+        if group_size <= 1:
+            return self.video_rate.target_bps
+        return self.video_rate.target_bps * group_size / (group_size + 1)
+
+    def _emit_bitrate_budget(self) -> None:
+        self.bitrateChanged.emit(self._encoder_budget_bps())
+
     def reset_video_stream(self) -> None:
+        if self.video_sender.isRunning():
+            self.video_sender.reset_stream()
+            return
         self._clear_video_queue()
         self._h264_recovery_pending = True
 
+    def _sync_video_sender(self) -> None:
+        socket = self.socket
+        peer_address = self.peer_address
+        self.video_sender.configure(
+            int(socket.socketDescriptor()) if socket is not None else -1,
+            peer_address.toString() if peer_address is not None else None,
+            self.peer_port,
+            self.session,
+            self.peer_capabilities,
+            self._fec_group_size(),
+            self.video_rate.target_bps,
+        )
+
     def _start_video_frame(
         self,
-        frame: tuple[bytes, int, int, int, bool],
+        frame: tuple[bytes, int, int, int, int, bool],
     ) -> None:
-        payload, width, height, capture_timestamp_ns, keyframe = frame
+        (
+            payload,
+            width,
+            height,
+            capture_timestamp_ns,
+            encoded_timestamp_ns,
+            keyframe,
+        ) = frame
         self.set_video_size(width, height)
         self.frame_id = (self.frame_id + 1) & 0xFFFFFFFF
         try:
-            datagrams = fragment_h264(
+            datagrams = packetize_h264_with_fec(
                 self.session,
                 self.frame_id,
                 self.video_packet_id,
@@ -851,20 +1452,35 @@ class RemoteHost(QObject):
                 payload,
                 keyframe,
                 self.datagram_bytes,
+                self._fec_group_size(),
+                (
+                    encoded_timestamp_ns
+                    if self.peer_capabilities & CAPABILITY_VIDEO_STAGE_TIMING
+                    else 0
+                ),
             )
-            packets = list(datagrams)
+            packets = [
+                QueuedVideoDatagram(datagram, reserves_packet_id)
+                for datagram, reserves_packet_id in datagrams
+            ]
             self.video_packet_id = (
-                self.video_packet_id + len(packets)
+                self.video_packet_id
+                + sum(packet.reserves_packet_id for packet in packets)
             ) & 0xFFFFFFFF
         except ValueError as error:
             logger.warning(f"Remote video frame dropped: {error}")
             return
         self._video_packets.extend(packets)
-        self._video_tokens = max(
-            self._video_tokens,
-            float(self.datagram_bytes * 4),
+        now = time.monotonic()
+        self._active_video_started = now
+        bytes_per_second = self._video_pacing_bytes_per_second()
+        burst_bytes = self._video_pacing_burst_bytes()
+        self._video_tokens = min(
+            burst_bytes,
+            max(self._video_tokens, float(self.datagram_bytes * 4))
+            + max(0.0, now - self._video_token_updated) * bytes_per_second,
         )
-        self._video_token_updated = time.monotonic()
+        self._video_token_updated = now
         if not self.video_send_timer.isActive():
             self.video_send_timer.start()
         self._drain_video_packets()
@@ -878,23 +1494,30 @@ class RemoteHost(QObject):
         now = time.monotonic()
         elapsed = max(0.0, now - self._video_token_updated)
         self._video_token_updated = now
-        bytes_per_second = self.video_rate.target_bps / 8.0
-        burst_bytes = max(float(self.datagram_bytes * 4), bytes_per_second * 0.01)
+        bytes_per_second = self._video_pacing_bytes_per_second()
+        burst_bytes = self._video_pacing_burst_bytes()
         self._video_tokens = min(
             burst_bytes,
             self._video_tokens + elapsed * bytes_per_second,
         )
 
+        loopback = peer_address.isLoopback()
+        packet_limit = 4096 if loopback else 16
         sent_packets = 0
-        while self._video_packets and sent_packets < 16:
+        while self._video_packets and sent_packets < packet_limit:
             datagram = self._video_packets[0]
-            if self._video_tokens < len(datagram):
+            if not loopback and self._video_tokens < len(datagram.data):
                 break
-            written = socket.writeDatagram(datagram, peer_address, self.peer_port)
+            written = socket.writeDatagram(datagram.data, peer_address, self.peer_port)
             if written < 0:
-                logger.debug(f"Remote video packet dropped: {socket.errorString()}")
+                # A full OS UDP send buffer is transient.  Keep the datagram
+                # queued for the next 2 ms tick instead of corrupting this
+                # H.264 frame and forcing a keyframe recovery cycle.
+                logger.debug(f"Remote video send deferred: {socket.errorString()}")
+                return
             self._video_packets.popleft()
-            self._video_tokens -= len(datagram)
+            if not loopback:
+                self._video_tokens -= len(datagram.data)
             sent_packets += 1
 
         if self._video_packets:
@@ -906,25 +1529,41 @@ class RemoteHost(QObject):
         if pending is not None:
             self._start_video_frame(pending)
         else:
+            self._active_video_started = 0.0
             self.video_send_timer.stop()
+
+    def _video_pacing_bytes_per_second(self) -> float:
+        return self.video_rate.target_bps / 8.0 * VIDEO_PACING_BURST_MULTIPLIER
+
+    def _video_pacing_burst_bytes(self) -> float:
+        return max(
+            float(self.datagram_bytes * 4),
+            self._video_pacing_bytes_per_second() * 0.01,
+        )
 
     def _clear_video_queue(self) -> None:
         self.video_send_timer.stop()
         # Packet IDs are reserved when a frame is fragmented. Reclaim IDs for
         # datagrams that never reached the OS so the Client's loss percentage
         # measures network loss instead of intentional sender queue trimming.
+        unsent_data_packets = sum(
+            packet.reserves_packet_id for packet in self._video_packets
+        )
         self.video_packet_id = (
-            self.video_packet_id - len(self._video_packets)
+            self.video_packet_id - unsent_data_packets
         ) & 0xFFFFFFFF
         self._video_packets.clear()
         self._pending_h264_frames.clear()
+        self._active_video_started = 0.0
         self._video_tokens = 0.0
         self._video_token_updated = time.monotonic()
 
     def _back_off_for_sender_congestion(self) -> None:
         """Reduce both encoder and packet-pacer rates when the local queue grows."""
         now = time.monotonic()
-        if now - self._last_sender_congestion < 0.5:
+        # Bitrate changes reopen some hardware encoders.  Do not compound a
+        # transient queue spike with repeated expensive reconfiguration.
+        if now - self._last_sender_congestion < 2.0:
             return
         self._last_sender_congestion = now
         old_bps = self.video_rate.target_bps
@@ -934,13 +1573,14 @@ class RemoteHost(QObject):
         self._last_reported_bitrate_mbps = new_bps / 1_000_000.0
         self._video_tokens = min(
             self._video_tokens,
-            max(float(self.datagram_bytes * 4), new_bps / 8.0 * 0.01),
+            self._video_pacing_burst_bytes(),
         )
         logger.info(
             f"Remote video sender queue congested; target: "
             f"{self._last_reported_bitrate_mbps:.1f} Mbps"
         )
-        self.bitrateChanged.emit(new_bps)
+        self._sync_video_sender()
+        self._emit_bitrate_budget()
 
     def _same_peer(self, address: QHostAddress, port: int) -> bool:
         return self.peer_address == address and self.peer_port == port
@@ -1078,6 +1718,7 @@ class RemoteHost(QObject):
                 self._audio_stream_id = secrets.randbits(32) or 1
                 self._audio_sequence = 0
             self.last_seen = time.monotonic()
+            self._sync_video_sender()
             self._send_to(
                 pack_welcome(
                     self.session,
@@ -1100,7 +1741,11 @@ class RemoteHost(QObject):
         if packet.kind == PacketType.HEARTBEAT:
             return
         if packet.kind == PacketType.CAPABILITIES:
+            previous_fec = bool(self.peer_capabilities & CAPABILITY_VIDEO_FEC)
             self.peer_capabilities = unpack_capabilities(packet.payload)
+            if previous_fec != bool(self.peer_capabilities & CAPABILITY_VIDEO_FEC):
+                self._emit_bitrate_budget()
+            self._sync_video_sender()
             self._send_capabilities()
             return
         if packet.kind == PacketType.PING:
@@ -1130,24 +1775,28 @@ class RemoteHost(QObject):
             network_ms, frame_ms, loss_percent = unpack_video_feedback(
                 packet.payload
             )
+            old_fec_group = self._fec_group_size()
             old_mbps = self.video_rate.target_bps / 1_000_000.0
             new_mbps = self.video_rate.update(
                 network_ms,
                 frame_ms,
                 loss_percent,
             ) / 1_000_000.0
-            if abs(new_mbps - self._last_reported_bitrate_mbps) >= 0.25:
+            new_fec_group = self._fec_group_size()
+            if (
+                abs(new_mbps - self._last_reported_bitrate_mbps) >= 0.25
+                or new_fec_group != old_fec_group
+            ):
                 logger.info(
                     f"Remote video target: {new_mbps:.1f} Mbps "
-                    f"(RTT={network_ms}, frame={frame_ms}, loss={loss_percent})"
+                    f"(RTT={network_ms}, frame={frame_ms}, loss={loss_percent}, "
+                    f"FEC=1/{new_fec_group or 0})"
                 )
                 self._last_reported_bitrate_mbps = new_mbps
-                self.bitrateChanged.emit(self.video_rate.target_bps)
+                self._emit_bitrate_budget()
+            self._sync_video_sender()
             if new_mbps < old_mbps:
-                max_tokens = max(
-                    float(self.datagram_bytes * 4),
-                    self.video_rate.target_bps / 8.0 * 0.01,
-                )
+                max_tokens = self._video_pacing_burst_bytes()
                 self._video_tokens = min(self._video_tokens, max_tokens)
             return
         if packet.kind == PacketType.KEYFRAME_REQUEST:
@@ -1290,6 +1939,7 @@ class RemoteHost(QObject):
         self.last_sequence = None
         self.peer_capabilities = 0
         self._h264_recovery_pending = False
+        self._sync_video_sender()
         self.clientChanged.emit(False, f"{reason}: {peer}")
 
     def _check_watchdog(self) -> None:
@@ -1307,7 +1957,7 @@ class RemoteClient(QObject):
     """UDP client with automatic authentication retry and latest-frame delivery."""
 
     connectionChanged = Signal(bool, str)
-    h264FrameReady = Signal(bytes, object, bool)
+    h264FrameReady = Signal(bytes, object, object, object, bool)
     h264StreamInterrupted = Signal()
     sourceFormatChanged = Signal(int, int, int)
     rttChanged = Signal(float)
@@ -1323,6 +1973,7 @@ class RemoteClient(QObject):
         self.socket: QUdpSocket | None = None
         self.host_address: QHostAddress | None = None
         self.host_name = ""
+        self.received_bytes = 0
         self.host_port = 0
         self.token = ""
         self.connection_id = 0
@@ -1335,6 +1986,7 @@ class RemoteClient(QObject):
         self.microphone_active = False
         self.microphone_start_pending = False
         self.last_seen = 0.0
+        self.last_video_packet_received = 0.0
         self.h264_reassembler = VideoReassembler()
         self._last_h264_completed_frame_id: int | None = None
         self.video_loss_tracker = VideoPacketLossTracker()
@@ -1613,6 +2265,8 @@ class RemoteClient(QObject):
             CAPABILITY_MICROPHONE_UPLINK
             | CAPABILITY_VIDEO_FEEDBACK
             | CAPABILITY_H264
+            | CAPABILITY_VIDEO_FEC
+            | CAPABILITY_VIDEO_STAGE_TIMING
         )
         if self.audio_downlink_enabled:
             client_capabilities |= CAPABILITY_AUDIO_DOWNLINK
@@ -1654,6 +2308,8 @@ class RemoteClient(QObject):
                 continue
             try:
                 packet = unpack_packet(_qbytearray_bytes(datagram.data()))
+                if self.is_connected and packet.session == self.session:
+                    self.received_bytes += datagram.data().size()
                 self._handle_packet(packet)
             except ProtocolError as error:
                 logger.debug(f"Discarding malformed host packet: {error}")
@@ -1733,16 +2389,30 @@ class RemoteClient(QObject):
             stream_id, sequence, _captured_ns, pcm = unpack_audio_data(packet.payload)
             self.audioPcmReady.emit(stream_id, sequence, pcm)
             return
-        if packet.kind == PacketType.VIDEO_H264:
-            (
-                frame_id,
-                packet_id,
-                index,
-                count,
-                capture_timestamp_ns,
-                keyframe,
-                chunk,
-            ) = unpack_h264_fragment(packet.payload)
+        if packet.kind in (PacketType.VIDEO_H264, PacketType.VIDEO_H264_TIMED):
+            if packet.kind == PacketType.VIDEO_H264_TIMED:
+                (
+                    frame_id,
+                    packet_id,
+                    index,
+                    count,
+                    capture_timestamp_ns,
+                    encoded_timestamp_ns,
+                    keyframe,
+                    chunk,
+                ) = unpack_timed_h264_fragment(packet.payload)
+            else:
+                (
+                    frame_id,
+                    packet_id,
+                    index,
+                    count,
+                    capture_timestamp_ns,
+                    keyframe,
+                    chunk,
+                ) = unpack_h264_fragment(packet.payload)
+                encoded_timestamp_ns = 0
+            self.last_video_packet_received = time.monotonic()
             self._set_loss_mode("h264")
             self.video_loss_tracker.add(packet_id)
             in_progress = self.h264_reassembler.frame_id
@@ -1759,24 +2429,101 @@ class RemoteClient(QObject):
                 chunk,
             )
             if access_unit is not None:
-                previous_frame_id = self._last_h264_completed_frame_id
-                if previous_frame_id is not None:
-                    expected_frame_id = (previous_frame_id + 1) & 0xFFFFFFFF
-                    if frame_id != expected_frame_id:
-                        if sequence_is_newer(frame_id, previous_frame_id):
-                            self._interrupt_h264_stream()
-                        else:
-                            return
-                self._last_h264_completed_frame_id = frame_id
-                if keyframe:
-                    self._awaiting_h264_keyframe = False
-                elif self._awaiting_h264_keyframe:
-                    return
-                self.h264FrameReady.emit(
+                self._complete_h264_frame(
+                    frame_id,
                     access_unit,
                     capture_timestamp_ns,
+                    encoded_timestamp_ns,
                     keyframe,
                 )
+            return
+        if packet.kind in (PacketType.VIDEO_FEC, PacketType.VIDEO_FEC_TIMED):
+            if packet.kind == PacketType.VIDEO_FEC_TIMED:
+                (
+                    frame_id,
+                    _packet_id_start,
+                    frame_bytes,
+                    group_start,
+                    group_count,
+                    chunk_size,
+                    capture_timestamp_ns,
+                    encoded_timestamp_ns,
+                    keyframe,
+                    parity,
+                ) = unpack_timed_video_fec(packet.payload)
+            else:
+                (
+                    frame_id,
+                    _packet_id_start,
+                    frame_bytes,
+                    group_start,
+                    group_count,
+                    chunk_size,
+                    capture_timestamp_ns,
+                    keyframe,
+                    parity,
+                ) = unpack_video_fec(packet.payload)
+                encoded_timestamp_ns = 0
+            self.last_video_packet_received = time.monotonic()
+            self._set_loss_mode("h264")
+            previous_frame_id = self._last_h264_completed_frame_id
+            if previous_frame_id is not None and not sequence_is_newer(
+                frame_id,
+                previous_frame_id,
+            ):
+                return
+            in_progress = self.h264_reassembler.frame_id
+            if (
+                in_progress is not None
+                and frame_id != in_progress
+                and sequence_is_newer(frame_id, in_progress)
+            ):
+                self._interrupt_h264_stream()
+            access_unit = self.h264_reassembler.add_fec(
+                frame_id,
+                frame_bytes,
+                group_start,
+                group_count,
+                chunk_size,
+                parity,
+            )
+            if access_unit is not None:
+                self._complete_h264_frame(
+                    frame_id,
+                    access_unit,
+                    capture_timestamp_ns,
+                    encoded_timestamp_ns,
+                    keyframe,
+                )
+
+    def _complete_h264_frame(
+        self,
+        frame_id: int,
+        access_unit: bytes,
+        capture_timestamp_ns: int,
+        encoded_timestamp_ns: int,
+        keyframe: bool,
+    ) -> None:
+        previous_frame_id = self._last_h264_completed_frame_id
+        if previous_frame_id is not None:
+            expected_frame_id = (previous_frame_id + 1) & 0xFFFFFFFF
+            if frame_id != expected_frame_id:
+                if sequence_is_newer(frame_id, previous_frame_id):
+                    self._interrupt_h264_stream()
+                else:
+                    return
+        self._last_h264_completed_frame_id = frame_id
+        if keyframe:
+            self._awaiting_h264_keyframe = False
+        elif self._awaiting_h264_keyframe:
+            return
+        self.h264FrameReady.emit(
+            access_unit,
+            capture_timestamp_ns,
+            encoded_timestamp_ns,
+            time.monotonic_ns(),
+            keyframe,
+        )
 
     def _interrupt_h264_stream(self) -> None:
         if not self._awaiting_h264_keyframe:
@@ -1801,6 +2548,35 @@ class RemoteClient(QObject):
         delay_ms = max(0.0, delay_ns / 1_000_000)
         self._latest_frame_delay_ms = delay_ms
         return delay_ms
+
+    def video_stage_delays_ms(
+        self,
+        capture_timestamp_ns: int,
+        encoded_timestamp_ns: int,
+        received_timestamp_ns: int,
+        decoded_timestamp_ns: int,
+        displayed_timestamp_ns: int,
+    ) -> tuple[float | None, float | None, float | None, float | None]:
+        """Return encode, transfer, decode and presentation durations."""
+
+        def duration_ms(start_ns: int, end_ns: int) -> float | None:
+            if start_ns <= 0 or end_ns <= 0:
+                return None
+            duration_ns = end_ns - start_ns
+            if duration_ns < -100_000_000 or duration_ns > 60_000_000_000:
+                return None
+            return max(0.0, duration_ns / 1_000_000)
+
+        encode_ms = duration_ms(capture_timestamp_ns, encoded_timestamp_ns)
+        transfer_ms = None
+        if self._host_minus_client_ns is not None:
+            transfer_ms = duration_ms(
+                encoded_timestamp_ns - int(self._host_minus_client_ns),
+                received_timestamp_ns,
+            )
+        decode_ms = duration_ms(received_timestamp_ns, decoded_timestamp_ns)
+        display_ms = duration_ms(decoded_timestamp_ns, displayed_timestamp_ns)
+        return encode_ms, transfer_ms, decode_ms, display_ms
 
     def _record_time_sync(self, payload: bytes) -> None:
         client_sent_ns, host_received_ns, host_sent_ns = unpack_time_sync_reply(payload)
@@ -1839,6 +2615,7 @@ class RemoteClient(QObject):
         self._latest_frame_delay_ms = None
         self._last_keyframe_request = 0.0
         self._awaiting_h264_keyframe = False
+        self.last_video_packet_received = 0.0
         self.h264_reassembler.clear()
         self._last_h264_completed_frame_id = None
 

@@ -1,0 +1,8 @@
+- module-name: 'd3d11_presenter' # checksum: 308241b3
+  dlls:
+    - from_filenames:
+        relative_path: 'native'
+        prefixes:
+          - 'd3d11_video_renderer'
+      dest_path: 'native'
+      when: 'win32'

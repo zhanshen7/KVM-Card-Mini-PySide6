@@ -801,14 +801,26 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             float(self.remote_config.get("max_bitrate_mbps", 12)) * 0.9,
             self,
         )
-        h264_encoder.encoded.connect(host.send_h264)
-        h264_encoder.streamReset.connect(host.reset_video_stream)
+        # Both entry points only place work into the dedicated sender's
+        # thread-safe mailbox.  Direct delivery avoids routing encoded video
+        # through the busy GUI event queue first.
+        h264_encoder.encoded.connect(
+            host.send_h264,
+            Qt.ConnectionType.DirectConnection,
+        )
+        h264_encoder.streamReset.connect(
+            host.reset_video_stream,
+            Qt.ConnectionType.DirectConnection,
+        )
         h264_encoder.backendChanged.connect(self._remote_h264_backend_changed)
         h264_encoder.encodingError.connect(self._remote_h264_error)
         host.bitrateChanged.connect(
             lambda bitrate_bps: h264_encoder.set_bitrate(bitrate_bps * 0.9)
         )
-        host.keyframeRequested.connect(h264_encoder.force_keyframe)
+        host.keyframeRequested.connect(
+            h264_encoder.force_keyframe,
+            Qt.ConnectionType.DirectConnection,
+        )
         h264_encoder.start()
         self.remote_host = host
         self.remote_h264_encoder = h264_encoder
@@ -1037,6 +1049,11 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                     "远程客户端不支持 H.264，无法传输画面",
                     8000,
                 )
+            return
+        # Drop raw capture frames before H.264 encoding when the network sender
+        # is busy.  Dropping an already encoded P frame would break the codec's
+        # reference chain and force an expensive recovery IDR.
+        if not self.remote_host.can_accept_video_frame():
             return
         nv12_frame = nv12_data_from_video_frame(frame)
         if nv12_frame is None:
@@ -1924,7 +1941,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 self.config["fullscreen_alert_showed"] = True
                 self.save_config()
             self.set_system_hook(True)
-            self.set_hide_cursor(True)
+            self.set_hide_cursor(False)
             self.showFullScreen()
             self.action_fullscreen.setChecked(True)
             self.action_Resize_window.setEnabled(False)

@@ -26,6 +26,9 @@ _KEYBOARD = struct.Struct("!IB6B")
 _MOUSE_ABS = struct.Struct("!IBHHb")
 _MOUSE_REL = struct.Struct("!IBbbb")
 _VIDEO_H264 = struct.Struct("!IIHHQB")
+_VIDEO_FEC = struct.Struct("!IIIHHHQB")
+_VIDEO_H264_TIMED = struct.Struct("!IIHHQQB")
+_VIDEO_FEC_TIMED = struct.Struct("!IIIHHHQQB")
 _PING = struct.Struct("!Q")
 _TIME_SYNC_REPLY = struct.Struct("!QQQ")
 _CAPABILITIES = struct.Struct("!I")
@@ -39,6 +42,8 @@ CAPABILITY_MICROPHONE_UPLINK = 1 << 1
 CAPABILITY_VIDEO_FEEDBACK = 1 << 2
 CAPABILITY_H264 = 1 << 3
 CAPABILITY_AUDIO_DOWNLINK = 1 << 4
+CAPABILITY_VIDEO_FEC = 1 << 5
+CAPABILITY_VIDEO_STAGE_TIMING = 1 << 6
 
 VIDEO_FEEDBACK_UNKNOWN = 0xFFFF
 
@@ -77,6 +82,9 @@ class PacketType(IntEnum):
     AUDIO_DATA = 29
     BYE = 30
     ERROR = 31
+    VIDEO_FEC = 32
+    VIDEO_H264_TIMED = 33
+    VIDEO_FEC_TIMED = 34
 
 
 @dataclass(frozen=True)
@@ -568,6 +576,249 @@ def unpack_h264_fragment(
     )
 
 
+def unpack_timed_h264_fragment(
+    payload: bytes,
+) -> tuple[int, int, int, int, int, int, bool, bytes]:
+    if len(payload) <= _VIDEO_H264_TIMED.size:
+        raise ProtocolError("invalid timed H.264 fragment")
+    (
+        frame_id,
+        packet_id,
+        index,
+        count,
+        capture_timestamp_ns,
+        encoded_timestamp_ns,
+        flags,
+    ) = _VIDEO_H264_TIMED.unpack_from(payload)
+    if (
+        count == 0
+        or count > MAX_FRAGMENT_COUNT
+        or index >= count
+        or encoded_timestamp_ns < capture_timestamp_ns
+        or flags & ~1
+    ):
+        raise ProtocolError("invalid timed H.264 fragment metadata")
+    return (
+        frame_id,
+        packet_id,
+        index,
+        count,
+        capture_timestamp_ns,
+        encoded_timestamp_ns,
+        bool(flags & 1),
+        payload[_VIDEO_H264_TIMED.size :],
+    )
+
+
+def packetize_h264_with_fec(
+    session: int,
+    frame_id: int,
+    packet_id_start: int,
+    capture_timestamp_ns: int,
+    access_unit: bytes,
+    keyframe: bool,
+    datagram_bytes: int = DEFAULT_DATAGRAM_BYTES,
+    fec_group_size: int = 0,
+    encoded_timestamp_ns: int = 0,
+) -> list[tuple[bytes, bool]]:
+    """Packetize H.264 and optionally add one XOR parity packet per group.
+
+    The boolean marks datagrams that reserve a video packet ID. FEC packets do
+    not participate in packet-loss sequence accounting.
+    """
+    if not access_unit or len(access_unit) > MAX_FRAME_BYTES:
+        raise ValueError(f"H.264 frame must contain 1..{MAX_FRAME_BYTES} bytes")
+    fec_group_size = max(0, min(int(fec_group_size), 64))
+    use_timing = encoded_timestamp_ns > 0
+    if encoded_timestamp_ns < 0 or (
+        use_timing and encoded_timestamp_ns < capture_timestamp_ns
+    ):
+        raise ValueError("encoded timestamp precedes capture timestamp")
+    if fec_group_size <= 1 and not use_timing:
+        return [
+            (packet, True)
+            for packet in fragment_h264(
+                session,
+                frame_id,
+                packet_id_start,
+                capture_timestamp_ns,
+                access_unit,
+                keyframe,
+                datagram_bytes,
+            )
+        ]
+
+    data_struct = _VIDEO_H264_TIMED if use_timing else _VIDEO_H264
+    fec_struct = _VIDEO_FEC_TIMED if use_timing else _VIDEO_FEC
+    data_kind = (
+        PacketType.VIDEO_H264_TIMED if use_timing else PacketType.VIDEO_H264
+    )
+    fec_kind = PacketType.VIDEO_FEC_TIMED if use_timing else PacketType.VIDEO_FEC
+    overhead = _HEADER.size + max(data_struct.size, fec_struct.size)
+    chunk_size = int(datagram_bytes) - overhead
+    if chunk_size < 256:
+        raise ValueError("datagram size is too small")
+    fragment_count = (len(access_unit) + chunk_size - 1) // chunk_size
+    if fragment_count > MAX_FRAGMENT_COUNT:
+        raise ValueError("H.264 frame needs too many fragments")
+
+    chunks = [
+        access_unit[index * chunk_size : (index + 1) * chunk_size]
+        for index in range(fragment_count)
+    ]
+    flags = 1 if keyframe else 0
+    packets: list[tuple[bytes, bool]] = []
+    fec_enabled = fec_group_size > 1
+    group_stride = fec_group_size if fec_enabled else fragment_count
+    for group_start in range(0, fragment_count, group_stride):
+        group = chunks[group_start : group_start + group_stride]
+        for offset, chunk in enumerate(group):
+            index = group_start + offset
+            metadata = (
+                _VIDEO_H264_TIMED.pack(
+                    frame_id & 0xFFFFFFFF,
+                    (packet_id_start + index) & 0xFFFFFFFF,
+                    index,
+                    fragment_count,
+                    capture_timestamp_ns & 0xFFFFFFFFFFFFFFFF,
+                    encoded_timestamp_ns & 0xFFFFFFFFFFFFFFFF,
+                    flags,
+                )
+                if use_timing
+                else _VIDEO_H264.pack(
+                    frame_id & 0xFFFFFFFF,
+                    (packet_id_start + index) & 0xFFFFFFFF,
+                    index,
+                    fragment_count,
+                    capture_timestamp_ns & 0xFFFFFFFFFFFFFFFF,
+                    flags,
+                )
+            )
+            packets.append((pack_packet(data_kind, session, metadata + chunk), True))
+
+        if not fec_enabled or len(group) <= 1:
+            continue
+        parity_value = 0
+        for chunk in group:
+            parity_value ^= int.from_bytes(chunk, "little")
+        parity = parity_value.to_bytes(chunk_size, "little")
+        fec_metadata = (
+            _VIDEO_FEC_TIMED.pack(
+                frame_id & 0xFFFFFFFF,
+                packet_id_start & 0xFFFFFFFF,
+                len(access_unit),
+                group_start,
+                len(group),
+                chunk_size,
+                capture_timestamp_ns & 0xFFFFFFFFFFFFFFFF,
+                encoded_timestamp_ns & 0xFFFFFFFFFFFFFFFF,
+                flags,
+            )
+            if use_timing
+            else _VIDEO_FEC.pack(
+                frame_id & 0xFFFFFFFF,
+                packet_id_start & 0xFFFFFFFF,
+                len(access_unit),
+                group_start,
+                len(group),
+                chunk_size,
+                capture_timestamp_ns & 0xFFFFFFFFFFFFFFFF,
+                flags,
+            )
+        )
+        packets.append((pack_packet(fec_kind, session, fec_metadata + parity), False))
+    return packets
+
+
+def unpack_video_fec(
+    payload: bytes,
+) -> tuple[int, int, int, int, int, int, int, bool, bytes]:
+    if len(payload) <= _VIDEO_FEC.size:
+        raise ProtocolError("invalid video FEC payload")
+    (
+        frame_id,
+        packet_id_start,
+        frame_bytes,
+        group_start,
+        group_count,
+        chunk_size,
+        capture_timestamp_ns,
+        flags,
+    ) = _VIDEO_FEC.unpack_from(payload)
+    parity = payload[_VIDEO_FEC.size :]
+    fragment_count = (frame_bytes + chunk_size - 1) // chunk_size if chunk_size else 0
+    if (
+        not 1 <= frame_bytes <= MAX_FRAME_BYTES
+        or chunk_size < 256
+        or len(parity) != chunk_size
+        or fragment_count == 0
+        or fragment_count > MAX_FRAGMENT_COUNT
+        or group_count <= 1
+        or group_count > 64
+        or group_start >= fragment_count
+        or group_start + group_count > fragment_count
+        or flags & ~1
+    ):
+        raise ProtocolError("invalid video FEC metadata")
+    return (
+        frame_id,
+        packet_id_start,
+        frame_bytes,
+        group_start,
+        group_count,
+        chunk_size,
+        capture_timestamp_ns,
+        bool(flags & 1),
+        parity,
+    )
+
+
+def unpack_timed_video_fec(
+    payload: bytes,
+) -> tuple[int, int, int, int, int, int, int, int, bool, bytes]:
+    if len(payload) <= _VIDEO_FEC_TIMED.size:
+        raise ProtocolError("invalid timed video FEC payload")
+    (
+        frame_id,
+        packet_id_start,
+        frame_bytes,
+        group_start,
+        group_count,
+        chunk_size,
+        capture_timestamp_ns,
+        encoded_timestamp_ns,
+        flags,
+    ) = _VIDEO_FEC_TIMED.unpack_from(payload)
+    parity = payload[_VIDEO_FEC_TIMED.size :]
+    fragment_count = (frame_bytes + chunk_size - 1) // chunk_size if chunk_size else 0
+    if (
+        not 1 <= frame_bytes <= MAX_FRAME_BYTES
+        or chunk_size < 256
+        or len(parity) != chunk_size
+        or fragment_count == 0
+        or fragment_count > MAX_FRAGMENT_COUNT
+        or group_count <= 1
+        or group_count > 64
+        or group_start >= fragment_count
+        or group_start + group_count > fragment_count
+        or encoded_timestamp_ns < capture_timestamp_ns
+        or flags & ~1
+    ):
+        raise ProtocolError("invalid timed video FEC metadata")
+    return (
+        frame_id,
+        packet_id_start,
+        frame_bytes,
+        group_start,
+        group_count,
+        chunk_size,
+        capture_timestamp_ns,
+        encoded_timestamp_ns,
+        bool(flags & 1),
+        parity,
+    )
+
+
 def sequence_is_newer(candidate: int, previous: int | None) -> bool:
     if previous is None:
         return True
@@ -583,12 +834,63 @@ class VideoReassembler:
     fragment_count: int = 0
     fragments: list[bytes | None] = field(default_factory=list)
     received_bytes: int = 0
+    fec_frame_bytes: int = 0
+    fec_chunk_size: int = 0
+    fec_groups: dict[int, tuple[int, bytes]] = field(default_factory=dict)
 
     def clear(self) -> None:
         self.frame_id = None
         self.fragment_count = 0
         self.fragments.clear()
         self.received_bytes = 0
+        self.fec_frame_bytes = 0
+        self.fec_chunk_size = 0
+        self.fec_groups.clear()
+
+    def _begin(self, frame_id: int, count: int) -> None:
+        self.frame_id = frame_id
+        self.fragment_count = count
+        self.fragments = [None] * count
+        self.received_bytes = 0
+        self.fec_frame_bytes = 0
+        self.fec_chunk_size = 0
+        self.fec_groups.clear()
+
+    def _finish_if_complete(self) -> bytes | None:
+        if not self.fragments or any(fragment is None for fragment in self.fragments):
+            return None
+        completed = b"".join(fragment for fragment in self.fragments if fragment)
+        if self.fec_frame_bytes:
+            completed = completed[: self.fec_frame_bytes]
+        self.clear()
+        return completed
+
+    def _recover_groups(self) -> None:
+        if not self.fec_chunk_size:
+            return
+        for group_start, (group_count, parity) in tuple(self.fec_groups.items()):
+            missing = [
+                index
+                for index in range(group_start, group_start + group_count)
+                if self.fragments[index] is None
+            ]
+            if len(missing) != 1:
+                continue
+            recovered = int.from_bytes(parity, "little")
+            for index in range(group_start, group_start + group_count):
+                chunk = self.fragments[index]
+                if chunk is not None:
+                    recovered ^= int.from_bytes(chunk, "little")
+            missing_index = missing[0]
+            expected_size = self.fec_chunk_size
+            if missing_index == self.fragment_count - 1:
+                expected_size = self.fec_frame_bytes - (
+                    missing_index * self.fec_chunk_size
+                )
+            chunk = recovered.to_bytes(self.fec_chunk_size, "little")[:expected_size]
+            self.fragments[missing_index] = chunk
+            self.received_bytes += len(chunk)
+            del self.fec_groups[group_start]
 
     def add(
         self,
@@ -600,10 +902,7 @@ class VideoReassembler:
         if not chunk or count <= 0 or count > MAX_FRAGMENT_COUNT or index >= count:
             return None
         if self.frame_id is None or sequence_is_newer(frame_id, self.frame_id):
-            self.frame_id = frame_id
-            self.fragment_count = count
-            self.fragments = [None] * count
-            self.received_bytes = 0
+            self._begin(frame_id, count)
         elif frame_id != self.frame_id:
             return None
         elif count != self.fragment_count:
@@ -616,9 +915,41 @@ class VideoReassembler:
         if self.received_bytes > MAX_FRAME_BYTES:
             self.clear()
             return None
-        if any(fragment is None for fragment in self.fragments):
-            return None
+        self._recover_groups()
+        return self._finish_if_complete()
 
-        completed = b"".join(fragment for fragment in self.fragments if fragment)
-        self.clear()
-        return completed
+    def add_fec(
+        self,
+        frame_id: int,
+        frame_bytes: int,
+        group_start: int,
+        group_count: int,
+        chunk_size: int,
+        parity: bytes,
+    ) -> bytes | None:
+        fragment_count = (frame_bytes + chunk_size - 1) // chunk_size
+        if self.frame_id is None or sequence_is_newer(frame_id, self.frame_id):
+            self._begin(frame_id, fragment_count)
+        elif frame_id != self.frame_id:
+            return None
+        elif fragment_count != self.fragment_count:
+            self.clear()
+            return None
+        if (
+            not parity
+            or len(parity) != chunk_size
+            or group_count <= 1
+            or group_start + group_count > fragment_count
+        ):
+            return None
+        if self.fec_chunk_size not in (0, chunk_size) or self.fec_frame_bytes not in (
+            0,
+            frame_bytes,
+        ):
+            self.clear()
+            return None
+        self.fec_chunk_size = chunk_size
+        self.fec_frame_bytes = frame_bytes
+        self.fec_groups[group_start] = (group_count, parity)
+        self._recover_groups()
+        return self._finish_if_complete()

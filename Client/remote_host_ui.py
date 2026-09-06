@@ -36,6 +36,16 @@ def audio_output_descriptions() -> list[str]:
     return descriptions
 
 
+def audio_input_descriptions() -> list[str]:
+    """Return the currently available audio-input descriptions without duplicates."""
+    descriptions = []
+    for device in QMediaDevices.audioInputs():
+        description = device.description().strip()
+        if description and description not in descriptions:
+            descriptions.append(description)
+    return descriptions
+
+
 class RemoteHostSettingsDialog(QDialog):
     def __init__(self, config: dict, running: bool, parent=None):
         super().__init__(parent)
@@ -94,6 +104,31 @@ class RemoteHostSettingsDialog(QDialog):
         self.max_bitrate_mbps.setSuffix(" Mbps")
         self.max_bitrate_mbps.setValue(int(config.get("max_bitrate_mbps", 12)))
 
+        self.audio_enabled = QCheckBox("向远程客户端传输采集卡声音")
+        self.audio_enabled.setChecked(bool(config.get("audio_enabled", True)))
+        self.audio_input_device = QComboBox()
+        self.audio_input_device.addItem("自动匹配采集卡（推荐）", "Auto")
+        self.audio_input_device.addItem("系统默认", "Default")
+        for description in audio_input_descriptions():
+            self.audio_input_device.addItem(description, description)
+        configured_input = str(config.get("audio_input_device", "Auto") or "Auto")
+        input_index = self.audio_input_device.findData(configured_input)
+        if input_index < 0:
+            self.audio_input_device.addItem(configured_input, configured_input)
+            input_index = self.audio_input_device.count() - 1
+        self.audio_input_device.setCurrentIndex(input_index)
+        self.audio_capture_buffer_ms = QSpinBox()
+        self.audio_capture_buffer_ms.setRange(10, 100)
+        self.audio_capture_buffer_ms.setSingleStep(10)
+        self.audio_capture_buffer_ms.setSuffix(" ms")
+        self.audio_capture_buffer_ms.setValue(
+            int(config.get("audio_capture_buffer_ms", 20))
+        )
+        self.audio_enabled.toggled.connect(self.audio_input_device.setEnabled)
+        self.audio_enabled.toggled.connect(self.audio_capture_buffer_ms.setEnabled)
+        self.audio_input_device.setEnabled(self.audio_enabled.isChecked())
+        self.audio_capture_buffer_ms.setEnabled(self.audio_enabled.isChecked())
+
         self.microphone_enabled = QCheckBox("允许远程客户端麦克风")
         self.microphone_enabled.setChecked(bool(config.get("microphone_enabled", True)))
         self.microphone_output_device = QComboBox()
@@ -128,6 +163,9 @@ class RemoteHostSettingsDialog(QDialog):
         form.addRow("远程视频编码：", QLabel("H.264（AMD AMF 硬件编码）"))
         form.addRow(self.adaptive_bitrate)
         form.addRow("最高视频码率：", self.max_bitrate_mbps)
+        form.addRow(self.audio_enabled)
+        form.addRow("远程声音输入设备：", self.audio_input_device)
+        form.addRow("远程声音采集缓冲：", self.audio_capture_buffer_ms)
         form.addRow(self.microphone_enabled)
         form.addRow("麦克风输出设备：", self.microphone_output_device)
         form.addRow("麦克风缓冲：", self.microphone_buffer_ms)
@@ -168,6 +206,9 @@ class RemoteHostSettingsDialog(QDialog):
             "datagram_bytes": 1200,
             "adaptive_bitrate": self.adaptive_bitrate.isChecked(),
             "max_bitrate_mbps": self.max_bitrate_mbps.value(),
+            "audio_enabled": self.audio_enabled.isChecked(),
+            "audio_input_device": self.audio_input_device.currentData(),
+            "audio_capture_buffer_ms": self.audio_capture_buffer_ms.value(),
             "microphone_enabled": self.microphone_enabled.isChecked(),
             "microphone_output_device": self.microphone_output_device.currentData(),
             "microphone_buffer_ms": self.microphone_buffer_ms.value(),

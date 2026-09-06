@@ -26,6 +26,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QHostInfo, QUdpSocket
 from remote_protocol import (
+    CAPABILITY_AUDIO_DOWNLINK,
     CAPABILITY_H264,
     CAPABILITY_MICROPHONE_UPLINK,
     CAPABILITY_VIDEO_FEEDBACK,
@@ -34,6 +35,7 @@ from remote_protocol import (
     ProtocolError,
     VideoReassembler,
     fragment_h264,
+    pack_audio_data,
     pack_capabilities,
     pack_hello,
     pack_keyboard,
@@ -51,6 +53,7 @@ from remote_protocol import (
     pack_video_feedback,
     pack_welcome,
     sequence_is_newer,
+    unpack_audio_data,
     unpack_capabilities,
     unpack_h264_fragment,
     unpack_hello,
@@ -640,6 +643,7 @@ class RemoteHost(QObject):
         microphone_allowed: bool = True,
         max_bitrate_mbps: float = 12.0,
         adaptive_bitrate: bool = True,
+        audio_allowed: bool = True,
     ):
         super().__init__(parent)
         self.listen_address = listen_address
@@ -658,6 +662,9 @@ class RemoteHost(QObject):
         self.video_packet_id = 0
         self.peer_capabilities = 0
         self.microphone_allowed = bool(microphone_allowed)
+        self.audio_allowed = bool(audio_allowed)
+        self._audio_stream_id = secrets.randbits(32) or 1
+        self._audio_sequence = 0
         self._microphone_stream_id: int | None = None
         self._microphone_status: tuple[bool, str] | None = None
         self._microphone_rate_started = 0.0
@@ -700,6 +707,8 @@ class RemoteHost(QObject):
         capabilities = CAPABILITY_VIDEO_FEEDBACK | CAPABILITY_H264
         if self.microphone_allowed:
             capabilities |= CAPABILITY_MICROPHONE_UPLINK
+        if self.audio_allowed:
+            capabilities |= CAPABILITY_AUDIO_DOWNLINK
         return capabilities
 
     @property
@@ -751,6 +760,35 @@ class RemoteHost(QObject):
     def set_video_size(self, width: int, height: int) -> None:
         self.video_width = max(0, int(width))
         self.video_height = max(0, int(height))
+
+    def set_audio_available(self, available: bool) -> None:
+        available = bool(available)
+        if self.audio_allowed == available:
+            return
+        self.audio_allowed = available
+        self._send_capabilities()
+
+    def send_audio_pcm(self, pcm: bytes) -> None:
+        if not (
+            self.has_client
+            and self.audio_allowed
+            and self.peer_capabilities & CAPABILITY_AUDIO_DOWNLINK
+            and self.peer_address is not None
+        ):
+            return
+        self._audio_sequence = (self._audio_sequence + 1) & 0xFFFFFFFF
+        try:
+            packet = pack_audio_data(
+                self.session,
+                self._audio_stream_id,
+                self._audio_sequence,
+                time.monotonic_ns(),
+                bytes(pcm),
+            )
+        except (TypeError, ValueError) as error:
+            logger.warning(f"Remote audio packet dropped: {error}")
+            return
+        self._send_to(packet, self.peer_address, self.peer_port)
 
     def send_h264(
         self,
@@ -1024,6 +1062,8 @@ class RemoteHost(QObject):
                 self.session = secrets.randbits(32) or 1
                 self.last_sequence = None
                 self.peer_capabilities = 0
+                self._audio_stream_id = secrets.randbits(32) or 1
+                self._audio_sequence = 0
                 self.clientChanged.emit(True, f"{address.toString()}:{port}")
             elif packet.session != self.peer_connection_id:
                 # The same UDP endpoint can reconnect after a one-way outage.
@@ -1035,6 +1075,8 @@ class RemoteHost(QObject):
                 self.session = secrets.randbits(32) or 1
                 self.last_sequence = None
                 self.peer_capabilities = 0
+                self._audio_stream_id = secrets.randbits(32) or 1
+                self._audio_sequence = 0
             self.last_seen = time.monotonic()
             self._send_to(
                 pack_welcome(
@@ -1270,6 +1312,8 @@ class RemoteClient(QObject):
     sourceFormatChanged = Signal(int, int, int)
     rttChanged = Signal(float)
     packetLossChanged = Signal(float)
+    audioPcmReady = Signal(object, object, bytes)
+    audioSupportedChanged = Signal(bool)
     microphoneSupportedChanged = Signal(bool)
     microphoneStatusChanged = Signal(bool, str)
     errorOccurred = Signal(str)
@@ -1285,6 +1329,7 @@ class RemoteClient(QObject):
         self.session = 0
         self.sequence = 0
         self.host_capabilities = 0
+        self.audio_downlink_enabled = True
         self.microphone_stream_id: int | None = None
         self.microphone_sequence = 0
         self.microphone_active = False
@@ -1322,6 +1367,18 @@ class RemoteClient(QObject):
     @property
     def microphone_supported(self) -> bool:
         return bool(self.host_capabilities & CAPABILITY_MICROPHONE_UPLINK)
+
+    @property
+    def audio_supported(self) -> bool:
+        return bool(self.host_capabilities & CAPABILITY_AUDIO_DOWNLINK)
+
+    def set_audio_downlink_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self.audio_downlink_enabled == enabled:
+            return
+        self.audio_downlink_enabled = enabled
+        if self.is_connected:
+            self._send_heartbeat()
 
     def connect_to_host(self, host: str, port: int, token: str) -> bool:
         self.close(send_bye=True)
@@ -1522,10 +1579,14 @@ class RemoteClient(QObject):
 
     def _set_host_capabilities(self, capabilities: int) -> None:
         old_supported = self.microphone_supported
+        old_audio_supported = self.audio_supported
         self.host_capabilities = int(capabilities) & 0xFFFFFFFF
         new_supported = self.microphone_supported
+        new_audio_supported = self.audio_supported
         if old_supported != new_supported:
             self.microphoneSupportedChanged.emit(new_supported)
+        if old_audio_supported != new_audio_supported:
+            self.audioSupportedChanged.emit(new_audio_supported)
         if not new_supported and (
             self.microphone_active or self.microphone_start_pending
         ):
@@ -1548,12 +1609,17 @@ class RemoteClient(QObject):
             return
         self._send(pack_packet(PacketType.HEARTBEAT, self.session))
         self._send(pack_ping(PacketType.PING, self.session, time.monotonic_ns()))
+        client_capabilities = (
+            CAPABILITY_MICROPHONE_UPLINK
+            | CAPABILITY_VIDEO_FEEDBACK
+            | CAPABILITY_H264
+        )
+        if self.audio_downlink_enabled:
+            client_capabilities |= CAPABILITY_AUDIO_DOWNLINK
         self._send(
             pack_capabilities(
                 self.session,
-                CAPABILITY_MICROPHONE_UPLINK
-                | CAPABILITY_VIDEO_FEEDBACK
-                | CAPABILITY_H264,
+                client_capabilities,
             )
         )
         self._send(pack_time_sync(self.session, time.monotonic_ns()))
@@ -1660,6 +1726,12 @@ class RemoteClient(QObject):
             return
         if packet.kind == PacketType.TIME_SYNC_REPLY:
             self._record_time_sync(packet.payload)
+            return
+        if packet.kind == PacketType.AUDIO_DATA:
+            if not self.audio_downlink_enabled:
+                return
+            stream_id, sequence, _captured_ns, pcm = unpack_audio_data(packet.payload)
+            self.audioPcmReady.emit(stream_id, sequence, pcm)
             return
         if packet.kind == PacketType.VIDEO_H264:
             (

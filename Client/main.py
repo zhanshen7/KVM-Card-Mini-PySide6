@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QWidget,
 )
-from remote_audio import RemoteMicrophonePlayer
+from remote_audio import MicrophoneCapture, RemoteMicrophonePlayer
 from remote_host_ui import RemoteHostSettingsDialog, new_access_token
 from remote_protocol import CAPABILITY_H264
 from remote_transport import (
@@ -155,6 +155,11 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.device_connected = False
         self.remote_host = None
         self.remote_h264_encoder = None
+        self.remote_audio_capture = MicrophoneCapture(self)
+        self.remote_audio_capture.pcmReady.connect(self._publish_remote_audio_pcm)
+        self.remote_audio_capture.errorOccurred.connect(
+            self._remote_audio_capture_error
+        )
         self.remote_microphone_player = RemoteMicrophonePlayer(self)
         self.remote_microphone_player.errorOccurred.connect(
             self._remote_microphone_error
@@ -189,6 +194,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             remote_defaults = {
                 "enabled": False,
                 "remote_only": False,
+                "audio_enabled": True,
+                "audio_input_device": "Auto",
+                "audio_capture_buffer_ms": 20,
                 "microphone_enabled": True,
                 "microphone_output_device": "Default",
                 "microphone_buffer_ms": 40,
@@ -771,6 +779,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             microphone_allowed=bool(self.remote_config.get("microphone_enabled", True)),
             max_bitrate_mbps=float(self.remote_config.get("max_bitrate_mbps", 12)),
             adaptive_bitrate=bool(self.remote_config.get("adaptive_bitrate", True)),
+            audio_allowed=bool(self.remote_config.get("audio_enabled", True)),
         )
         host.reportReady.connect(self._handle_remote_report)
         host.clientChanged.connect(self._remote_client_changed)
@@ -807,6 +816,22 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self._remote_last_frame_time = 0.0
         self._remote_video_mode = ""
         self.remote_config["enabled"] = True
+        if self.remote_config.get("audio_enabled", True):
+            audio_ok, audio_message = self.remote_audio_capture.start(
+                self._remote_audio_input_device_name(),
+                int(self.remote_config.get("audio_capture_buffer_ms", 20)),
+            )
+            host.set_audio_available(audio_ok)
+            if audio_ok:
+                logger.info(f"Remote audio capture: {audio_message}")
+            else:
+                self.statusBar().showMessage(
+                    f"远程声音未启动：{audio_message}",
+                    8000,
+                )
+        else:
+            self.remote_audio_capture.stop()
+            host.set_audio_available(False)
         endpoint = (
             f"{self.remote_config['listen_address']}:{self.remote_config['port']}/UDP"
         )
@@ -818,6 +843,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         return True
 
     def _stop_remote_runtime(self) -> None:
+        self.remote_audio_capture.stop()
         self.remote_microphone_player.stop()
         h264_encoder = self.remote_h264_encoder
         self.remote_h264_encoder = None
@@ -837,6 +863,40 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     def _remote_host_error(self, message: str) -> None:
         logger.warning(f"Remote Host: {message}")
         self.statusBar().showMessage(message, 5000)
+
+    def _publish_remote_audio_pcm(self, pcm: bytes) -> None:
+        if self.remote_host is not None:
+            self.remote_host.send_audio_pcm(pcm)
+
+    def _remote_audio_input_device_name(self) -> str:
+        requested = str(self.remote_config.get("audio_input_device", "Auto"))
+        if requested.casefold() != "auto":
+            return requested
+        video_device_name = str(self.video_config.get("device_name", "")).strip()
+        if self.camera_info is not None and self.camera_info.description():
+            video_device_name = self.camera_info.description().strip()
+        folded_video_name = video_device_name.casefold()
+        if folded_video_name:
+            for device in QMediaDevices.audioInputs():
+                description = device.description().strip()
+                folded_description = description.casefold()
+                if (
+                    folded_video_name in folded_description
+                    or folded_description in folded_video_name
+                ):
+                    logger.info(
+                        f"Remote audio input matched capture device: {description}"
+                    )
+                    return description
+        logger.warning(
+            "No audio input matched the capture device; using the system default"
+        )
+        return "Default"
+
+    def _remote_audio_capture_error(self, message: str) -> None:
+        logger.warning(f"Remote audio capture: {message}")
+        if self.remote_host is not None:
+            self.remote_host.set_audio_available(False)
 
     def _remote_h264_backend_changed(self, backend: str) -> None:
         self._remote_h264_failed = False

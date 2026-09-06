@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from remote_audio import MicrophoneCapture
+from remote_audio import MicrophoneCapture, RemoteMicrophonePlayer
 from remote_transport import LatestH264Decoder, RemoteClient
 
 PATH = os.path.dirname(os.path.abspath(__file__))
@@ -76,6 +76,9 @@ def load_client_config() -> dict:
         "relative_mouse": False,
         "relative_mouse_speed": 1.0,
         "system_keyboard_hook": True,
+        "remote_audio_enabled": True,
+        "remote_audio_output_device": "Default",
+        "remote_audio_buffer_ms": 40,
         "microphone_device": "Default",
         "microphone_capture_buffer_ms": 20,
     }
@@ -169,6 +172,70 @@ def bounded_microphone_buffer_ms(value) -> int:
     except (TypeError, ValueError):
         milliseconds = 20
     return max(10, min(milliseconds, 100))
+
+
+def bounded_remote_audio_buffer_ms(value) -> int:
+    try:
+        milliseconds = int(value)
+    except (TypeError, ValueError):
+        milliseconds = 40
+    return max(20, min(milliseconds, 200))
+
+
+class RemoteAudioSettingsDialog(QDialog):
+    def __init__(self, config: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("远程声音设置")
+        self.setMinimumWidth(440)
+
+        configured_device = str(
+            config.get("remote_audio_output_device", "Default")
+        ).strip()
+        configured_device = configured_device or "Default"
+        self.device_combo = QComboBox(self)
+        self.device_combo.addItem("系统默认扬声器", "Default")
+        known_names = {"default"}
+        for device in QMediaDevices.audioOutputs():
+            description = str(device.description()).strip()
+            folded = description.casefold()
+            if not description or folded in known_names:
+                continue
+            known_names.add(folded)
+            self.device_combo.addItem(description, description)
+        configured_index = self.device_combo.findData(configured_device)
+        if configured_index < 0:
+            self.device_combo.addItem(
+                f"{configured_device}（当前不可用）",
+                configured_device,
+            )
+            configured_index = self.device_combo.count() - 1
+        self.device_combo.setCurrentIndex(configured_index)
+
+        self.buffer_spin = QSpinBox(self)
+        self.buffer_spin.setRange(20, 200)
+        self.buffer_spin.setSingleStep(10)
+        self.buffer_spin.setSuffix(" ms")
+        self.buffer_spin.setValue(
+            bounded_remote_audio_buffer_ms(config.get("remote_audio_buffer_ms", 40))
+        )
+
+        form = QFormLayout()
+        form.addRow("播放设备：", self.device_combo)
+        form.addRow("播放缓冲：", self.buffer_spin)
+        note = QLabel("播放 Host 采集到的被控设备声音。", self)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(note)
+        layout.addWidget(buttons)
+
+    def values(self) -> tuple[str, int]:
+        return str(self.device_combo.currentData()), self.buffer_spin.value()
 
 
 class MicrophoneSettingsDialog(QDialog):
@@ -402,11 +469,19 @@ class RemoteClientWindow(QMainWindow):
         self.client.sourceFormatChanged.connect(self._source_format_changed)
         self.client.rttChanged.connect(self._rtt_changed)
         self.client.packetLossChanged.connect(self._packet_loss_changed)
+        self.client.audioPcmReady.connect(self._remote_audio_pcm_received)
+        self.client.audioSupportedChanged.connect(self._audio_supported_changed)
         self.client.microphoneSupportedChanged.connect(
             self._microphone_supported_changed
         )
         self.client.microphoneStatusChanged.connect(self._microphone_status_changed)
         self.client.errorOccurred.connect(self._network_error)
+        self.client.set_audio_downlink_enabled(
+            bool(self.config.get("remote_audio_enabled", True))
+        )
+
+        self.remote_audio_player = RemoteMicrophonePlayer(self)
+        self.remote_audio_player.errorOccurred.connect(self._remote_audio_error)
 
         self.microphone_capture = MicrophoneCapture(self)
         self.microphone_capture.pcmReady.connect(self.client.send_microphone_pcm)
@@ -531,6 +606,16 @@ class RemoteClientWindow(QMainWindow):
         video_menu.addAction(fullscreen_action)
 
         audio_menu = self.menuBar().addMenu("音频")
+        self.remote_audio_action = QAction("播放远程声音", self)
+        self.remote_audio_action.setCheckable(True)
+        self.remote_audio_action.setChecked(
+            bool(self.config.get("remote_audio_enabled", True))
+        )
+        self.remote_audio_action.toggled.connect(self._toggle_remote_audio)
+        remote_audio_settings_action = QAction("远程声音设置…", self)
+        remote_audio_settings_action.triggered.connect(
+            self.show_remote_audio_settings
+        )
         self.microphone_action = QAction("发送本机麦克风", self)
         self.microphone_action.setCheckable(True)
         self.microphone_action.setChecked(False)
@@ -541,6 +626,9 @@ class RemoteClientWindow(QMainWindow):
         microphone_settings_action.triggered.connect(
             self.show_microphone_settings
         )
+        audio_menu.addAction(self.remote_audio_action)
+        audio_menu.addAction(remote_audio_settings_action)
+        audio_menu.addSeparator()
         audio_menu.addAction(self.microphone_action)
         audio_menu.addAction(microphone_settings_action)
 
@@ -620,6 +708,60 @@ class RemoteClientWindow(QMainWindow):
         self.microphone_action.blockSignals(True)
         self.microphone_action.setChecked(bool(checked))
         self.microphone_action.blockSignals(False)
+
+    def show_remote_audio_settings(self) -> None:
+        dialog = RemoteAudioSettingsDialog(self.config, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        was_active = self.remote_audio_player.active
+        self.remote_audio_player.stop()
+        device_name, buffer_ms = dialog.values()
+        self.config["remote_audio_output_device"] = device_name
+        self.config["remote_audio_buffer_ms"] = buffer_ms
+        save_client_config(self.config)
+        if was_active and self.remote_audio_action.isChecked():
+            self._start_remote_audio()
+
+    def _toggle_remote_audio(self, enabled: bool) -> None:
+        self.config["remote_audio_enabled"] = bool(enabled)
+        save_client_config(self.config)
+        self.client.set_audio_downlink_enabled(enabled)
+        if enabled and self.client.is_connected and self.client.audio_supported:
+            self._start_remote_audio()
+        else:
+            self.remote_audio_player.stop()
+
+    def _start_remote_audio(self) -> None:
+        if self.remote_audio_player.active:
+            return
+        ok, message = self.remote_audio_player.start(
+            str(self.config.get("remote_audio_output_device", "Default")),
+            bounded_remote_audio_buffer_ms(
+                self.config.get("remote_audio_buffer_ms", 40)
+            ),
+        )
+        if ok:
+            self.statusBar().showMessage("远程声音已开启", 3000)
+        else:
+            self.statusBar().showMessage(f"远程声音无法播放：{message}", 5000)
+
+    def _audio_supported_changed(self, supported: bool) -> None:
+        if supported and self.remote_audio_action.isChecked():
+            self._start_remote_audio()
+        else:
+            self.remote_audio_player.stop()
+
+    def _remote_audio_pcm_received(
+        self,
+        stream_id: int,
+        sequence: int,
+        pcm: bytes,
+    ) -> None:
+        self.remote_audio_player.push_packet(stream_id, sequence, pcm)
+
+    def _remote_audio_error(self, message: str) -> None:
+        logger.warning(f"Remote audio: {message}")
+        self.statusBar().showMessage(f"远程声音错误：{message}", 5000)
 
     def _set_microphone_label(self, state: str, message: str = "") -> None:
         if state == "on":
@@ -738,6 +880,7 @@ class RemoteClientWindow(QMainWindow):
         self.connect_to(host, port, token)
 
     def connect_to(self, host: str, port: int, token: str) -> None:
+        self.remote_audio_player.stop()
         self._stop_microphone("连接已切换，麦克风已关闭")
         self.release_input()
         self.connection_generation += 1
@@ -764,6 +907,7 @@ class RemoteClientWindow(QMainWindow):
             if self.video.image.isNull():
                 self.video.clear_frame("已连接，等待远程画面…")
         else:
+            self.remote_audio_player.stop()
             self.connection_generation += 1
             self.microphone_capture.stop()
             self._set_microphone_action_checked(False)
@@ -1290,6 +1434,7 @@ class RemoteClientWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._stop_microphone("程序退出，麦克风已关闭")
+        self.remote_audio_player.stop()
         self._cancel_fullscreen_hotspot()
         self.release_input()
         self.state_timer.stop()

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtMultimedia import QVideoFrame, QVideoFrameFormat
 from remote_protocol import (
+    CAPABILITY_AUDIO_DOWNLINK,
     CAPABILITY_H264,
     CAPABILITY_MICROPHONE_UPLINK,
     CAPABILITY_VIDEO_FEEDBACK,
@@ -57,12 +58,18 @@ class TransportLoopbackTests(unittest.TestCase):
         client = RemoteClient()
         reports = []
         h264_frames = []
+        audio_packets = []
         rtt_samples = []
         loss_samples = []
         host.reportReady.connect(reports.append)
         client.h264FrameReady.connect(
             lambda access_unit, timestamp_ns, keyframe: h264_frames.append(
                 (access_unit, timestamp_ns, keyframe)
+            )
+        )
+        client.audioPcmReady.connect(
+            lambda stream_id, sequence, pcm: audio_packets.append(
+                (stream_id, sequence, pcm)
             )
         )
         client.rttChanged.connect(rtt_samples.append)
@@ -81,6 +88,9 @@ class TransportLoopbackTests(unittest.TestCase):
         self.assertTrue(host.supported_capabilities & CAPABILITY_VIDEO_FEEDBACK)
         self.assertTrue(host.peer_capabilities & CAPABILITY_H264)
         self.assertTrue(host.supported_capabilities & CAPABILITY_H264)
+        self.assertTrue(host.peer_capabilities & CAPABILITY_AUDIO_DOWNLINK)
+        self.assertTrue(host.supported_capabilities & CAPABILITY_AUDIO_DOWNLINK)
+        self.assertTrue(client.audio_supported)
         self.assertIsNotNone(client._host_minus_client_ns)
         original_bitrate = host.video_rate.target_bps
         client._send(pack_video_feedback(client.session, 500, 600, 20))
@@ -103,6 +113,11 @@ class TransportLoopbackTests(unittest.TestCase):
         client._send_heartbeat()
         self.assertTrue(self.wait_for(lambda: loss_samples and loss_samples[-1] >= 0))
         self.assertEqual(loss_samples[-1], 0.0)
+
+        pcm = bytes(index % 251 for index in range(MIC_PCM_BYTES))
+        host.send_audio_pcm(pcm)
+        self.assertTrue(self.wait_for(lambda: audio_packets))
+        self.assertEqual(audio_packets[-1][1:], (1, pcm))
 
         reports.clear()
         client.send_keyboard(0b10, [4, 5])
@@ -264,6 +279,35 @@ class TransportLoopbackTests(unittest.TestCase):
             )
             self.assertFalse(client.microphone_supported)
             self.assertFalse(client.request_microphone_start())
+        finally:
+            client.close()
+            host.stop()
+            self.app.processEvents()
+
+    def test_host_can_disable_audio_downlink_capability(self):
+        host = RemoteHost(
+            "127.0.0.1",
+            0,
+            "audio-disabled",
+            audio_allowed=False,
+        )
+        client = RemoteClient()
+        audio_packets = []
+        client.audioPcmReady.connect(lambda *packet: audio_packets.append(packet))
+        try:
+            self.assertTrue(host.start())
+            self.assertTrue(
+                client.connect_to_host(
+                    "127.0.0.1",
+                    self.host_port(host),
+                    "audio-disabled",
+                )
+            )
+            self.assertTrue(self.wait_for(lambda: client.is_connected))
+            self.assertFalse(client.audio_supported)
+            host.send_audio_pcm(bytes(MIC_PCM_BYTES))
+            self.app.processEvents()
+            self.assertEqual(audio_packets, [])
         finally:
             client.close()
             host.stop()

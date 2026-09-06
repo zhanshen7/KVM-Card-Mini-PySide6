@@ -23,6 +23,9 @@ class RemoteHostSettingsDialogTests(unittest.TestCase):
             "max_fps": 30,
             "adaptive_bitrate": True,
             "max_bitrate_mbps": 12,
+            "audio_enabled": True,
+            "audio_input_device": "Default",
+            "audio_capture_buffer_ms": 20,
             "microphone_enabled": True,
             "microphone_output_device": "Default",
             "microphone_buffer_ms": 40,
@@ -112,6 +115,26 @@ class RemoteHostSettingsDialogTests(unittest.TestCase):
             dialog.microphone_output_device.currentData(),
             "Disconnected USB Audio",
         )
+        dialog.close()
+
+    def test_remote_audio_input_and_buffer_values(self):
+        with patch(
+            "remote_host_ui.audio_input_descriptions",
+            return_value=["Capture Card Audio"],
+        ):
+            dialog = self.make_dialog(
+                audio_enabled=True,
+                audio_input_device="Capture Card Audio",
+                audio_capture_buffer_ms=30,
+            )
+
+        values = dialog.values()
+        self.assertTrue(values["audio_enabled"])
+        self.assertEqual(values["audio_input_device"], "Capture Card Audio")
+        self.assertEqual(values["audio_capture_buffer_ms"], 30)
+        dialog.audio_enabled.setChecked(False)
+        self.assertFalse(dialog.audio_input_device.isEnabled())
+        self.assertFalse(dialog.audio_capture_buffer_ms.isEnabled())
         dialog.close()
 
     def test_microphone_buffer_limits_and_step(self):

@@ -2,6 +2,7 @@ import random
 import unittest
 
 from remote_protocol import (
+    CAPABILITY_AUDIO_DOWNLINK,
     CAPABILITY_H264,
     CAPABILITY_MICROPHONE_UPLINK,
     CAPABILITY_VIDEO_FEEDBACK,
@@ -16,6 +17,7 @@ from remote_protocol import (
     ProtocolError,
     VideoReassembler,
     fragment_h264,
+    pack_audio_data,
     pack_capabilities,
     pack_hello,
     pack_keyboard,
@@ -30,6 +32,7 @@ from remote_protocol import (
     pack_time_sync_reply,
     pack_video_feedback,
     sequence_is_newer,
+    unpack_audio_data,
     unpack_capabilities,
     unpack_h264_fragment,
     unpack_hello,
@@ -135,6 +138,7 @@ class MicrophonePacketTests(unittest.TestCase):
         self.assertEqual(CAPABILITY_MICROPHONE_UPLINK, 1 << 1)
         self.assertEqual(CAPABILITY_VIDEO_FEEDBACK, 1 << 2)
         self.assertEqual(CAPABILITY_H264, 1 << 3)
+        self.assertEqual(CAPABILITY_AUDIO_DOWNLINK, 1 << 4)
         self.assertEqual(PacketType.MIC_START, 22)
         self.assertEqual(PacketType.MIC_DATA, 23)
         self.assertEqual(PacketType.MIC_STOP, 24)
@@ -142,6 +146,17 @@ class MicrophonePacketTests(unittest.TestCase):
         self.assertEqual(PacketType.VIDEO_FEEDBACK, 26)
         self.assertEqual(PacketType.VIDEO_H264, 27)
         self.assertEqual(PacketType.KEYFRAME_REQUEST, 28)
+        self.assertEqual(PacketType.AUDIO_DATA, 29)
+
+    def test_audio_downlink_packet_round_trip(self):
+        pcm = bytes(index % 251 for index in range(MIC_PCM_BYTES))
+        packet = unpack_packet(pack_audio_data(7, 123, 9, 8_765_432_100, pcm))
+
+        self.assertEqual(packet.kind, PacketType.AUDIO_DATA)
+        self.assertEqual(
+            unpack_audio_data(packet.payload),
+            (123, 9, 8_765_432_100, pcm),
+        )
 
     def test_rejects_invalid_video_feedback(self):
         valid = unpack_packet(pack_video_feedback(7, 10, 20, 3)).payload

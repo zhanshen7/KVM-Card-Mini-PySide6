@@ -20,6 +20,9 @@ audio_config:
 remote_config:
   enabled: false
   remote_only: false
+  audio_enabled: true
+  audio_input_device: Auto
+  audio_capture_buffer_ms: 20
   microphone_enabled: true
   microphone_output_device: Default
   microphone_buffer_ms: 40

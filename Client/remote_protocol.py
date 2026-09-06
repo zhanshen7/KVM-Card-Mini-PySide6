@@ -38,6 +38,7 @@ _MIC_STATUS = struct.Struct("!IB")
 CAPABILITY_MICROPHONE_UPLINK = 1 << 1
 CAPABILITY_VIDEO_FEEDBACK = 1 << 2
 CAPABILITY_H264 = 1 << 3
+CAPABILITY_AUDIO_DOWNLINK = 1 << 4
 
 VIDEO_FEEDBACK_UNKNOWN = 0xFFFF
 
@@ -73,6 +74,7 @@ class PacketType(IntEnum):
     VIDEO_FEEDBACK = 26
     VIDEO_H264 = 27
     KEYFRAME_REQUEST = 28
+    AUDIO_DATA = 29
     BYE = 30
     ERROR = 31
 
@@ -394,6 +396,24 @@ def pack_mic_data(
     pcm: bytes,
 ) -> bytes:
     """Pack exactly one 10 ms PCM S16LE microphone block."""
+    return _pack_pcm_data(
+        PacketType.MIC_DATA,
+        session,
+        stream_id,
+        sequence,
+        capture_timestamp_ns,
+        pcm,
+    )
+
+
+def _pack_pcm_data(
+    packet_type: PacketType,
+    session: int,
+    stream_id: int,
+    sequence: int,
+    capture_timestamp_ns: int,
+    pcm: bytes,
+) -> bytes:
     stream_id = _require_uint(stream_id, 32, "stream_id")
     sequence = _require_uint(sequence, 32, "sequence")
     capture_timestamp_ns = _require_uint(
@@ -406,7 +426,7 @@ def pack_mic_data(
             f"microphone PCM block must contain exactly {MIC_PCM_BYTES} bytes"
         )
     payload = _MIC_DATA.pack(stream_id, sequence, capture_timestamp_ns) + pcm
-    datagram = pack_packet(PacketType.MIC_DATA, session, payload)
+    datagram = pack_packet(packet_type, session, payload)
     if len(datagram) >= DEFAULT_DATAGRAM_BYTES:
         raise AssertionError("microphone datagram exceeds the wire size limit")
     return datagram
@@ -417,6 +437,29 @@ def unpack_mic_data(payload: bytes) -> tuple[int, int, int, bytes]:
         raise ProtocolError("invalid microphone data payload")
     stream_id, sequence, capture_timestamp_ns = _MIC_DATA.unpack_from(payload)
     return stream_id, sequence, capture_timestamp_ns, payload[_MIC_DATA.size :]
+
+
+def pack_audio_data(
+    session: int,
+    stream_id: int,
+    sequence: int,
+    capture_timestamp_ns: int,
+    pcm: bytes,
+) -> bytes:
+    """Pack one fixed 10 ms mono PCM block from Host to Client."""
+    return _pack_pcm_data(
+        PacketType.AUDIO_DATA,
+        session,
+        stream_id,
+        sequence,
+        capture_timestamp_ns,
+        pcm,
+    )
+
+
+def unpack_audio_data(payload: bytes) -> tuple[int, int, int, bytes]:
+    """Unpack one Host-to-Client PCM block."""
+    return unpack_mic_data(payload)
 
 
 def pack_mic_stop(session: int, stream_id: int) -> bytes:

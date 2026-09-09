@@ -1214,7 +1214,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 self.config["fullscreen_alert_showed"] = True
                 self.save_config()
             self.set_system_hook(True)
-            self.set_hide_cursor(True)
             self.showFullScreen()
             self.action_fullscreen.setChecked(True)
             self.action_Resize_window.setEnabled(False)
@@ -1223,7 +1222,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.set_checked(self.action_fullscreen, True)
         else:
             self.set_system_hook(False)
-            self.set_hide_cursor(False)
             self.showNormal()
             self.action_fullscreen.setChecked(False)
             self.action_Resize_window.setEnabled(True)

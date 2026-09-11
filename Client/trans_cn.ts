@@ -62,6 +62,11 @@
 <context>
     <name>MainWindow</name>
     <message>
+        <source>Clipboard</source>
+        <translation>剪切板</translation>
+    </message>
+
+    <message>
         <location filename="ui/main.ui" line="14"/>
         <source>USB KVM Client</source>
         <translation></translation>
@@ -180,6 +185,11 @@
 </context>
 <context>
     <name>MyMainWindow</name>
+    <message>
+        <source>Clipboard</source>
+        <translation>剪切板</translation>
+    </message>
+
     <message>
         <location filename="main.py" line="200"/>
         <source>Error</source>
@@ -390,6 +400,59 @@ or delete the config.yaml to reset the config file.</source>
         <location filename="main.py" line="1327"/>
         <source>Double click to capture mouse</source>
         <translation>双击鼠标左键启用鼠标捕捉</translation>
+    </message>
+</context>
+<context>
+    <name>ClipboardDialog</name>
+    <message>
+        <source>Clipboard</source>
+        <translation>剪切板</translation>
+    </message>
+    <message>
+        <source>Select the destination text field on the remote computer first. Use an English (US) keyboard layout with Caps Lock off.
+Supports English letters, numbers, symbols, tabs and newlines.</source>
+        <translation>请先在被控端选中要输入文字的位置，切换为美式英文键盘，并关闭大写锁定。
+支持英文字母、数字、符号、制表符和换行。</translation>
+    </message>
+    <message>
+        <source>Type or paste text to send</source>
+        <translation>输入或粘贴要发送的文字</translation>
+    </message>
+    <message>
+        <source>Send</source>
+        <translation>发送</translation>
+    </message>
+    <message>
+        <source>Stop</source>
+        <translation>停止</translation>
+    </message>
+    <message>
+        <source>Close</source>
+        <translation>关闭</translation>
+    </message>
+    <message>
+        <source>Keyboard device is not connected.</source>
+        <translation>键盘设备未连接，请先连接设备。</translation>
+    </message>
+    <message>
+        <source>Unsupported character: %1. No text was sent.</source>
+        <translation>暂不支持字符：%1。未发送任何文字。</translation>
+    </message>
+    <message>
+        <source>Connection lost. Sending stopped.</source>
+        <translation>设备连接中断，已停止发送。</translation>
+    </message>
+    <message>
+        <source>Sending...</source>
+        <translation>正在发送…</translation>
+    </message>
+    <message>
+        <source>Text sent.</source>
+        <translation>文字已发送。</translation>
+    </message>
+    <message>
+        <source>Sending stopped.</source>
+        <translation>已停止发送。</translation>
     </message>
 </context>
 </TS>

@@ -44,6 +44,8 @@
     </property>
     <addaction name="actionResetKeyboard"/>
     <addaction name="separator"/>
+    <addaction name="actionClipboard"/>
+    <addaction name="separator"/>
     <addaction name="actionSystem_hook"/>
    </widget>
    <widget class="QMenu" name="menuMouse">
@@ -99,6 +101,11 @@
   <action name="actionexit">
    <property name="text">
     <string>Exit</string>
+   </property>
+  </action>
+  <action name="actionClipboard">
+   <property name="text">
+    <string>Clipboard</string>
    </property>
   </action>
   <action name="actionResetKeyboard">

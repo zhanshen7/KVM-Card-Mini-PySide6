@@ -2,7 +2,8 @@
 param(
     [ValidateRange(1, 256)]
     [int]$Jobs = [Math]::Max(1, [Environment]::ProcessorCount),
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$T
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,6 +14,7 @@ $projectRoot = Split-Path -Parent $clientRoot
 $python = Join-Path $projectRoot ".venv\Scripts\python.exe"
 $outputDir = Join-Path $clientRoot "build_console"
 $releaseDir = Join-Path $clientRoot "Mini-KVM-Client"
+$executableName = if ($T) { "Mini-KVM-tmp.exe" } else { "Mini-KVM.exe" }
 $iconFile = Join-Path $clientRoot "icons\icon.ico"
 $dataDir = Join-Path $clientRoot "Data"
 $translationFiles = @(
@@ -72,6 +74,7 @@ try {
         "--experimental=force-dependencies-pefile"
         "--assume-yes-for-downloads"
         "--output-dir=$outputDir"
+        "--output-filename=$executableName"
         "--windows-icon-from-ico=$iconFile"
         "--jobs=$Jobs"
         ".\Mini-KVM.py"
@@ -103,11 +106,11 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
-    $releaseFile = Join-Path $releaseDir "Mini-KVM.exe"
+    $releaseFile = Join-Path $releaseDir $executableName
     if (Test-Path -LiteralPath $releaseFile) {
         Remove-Item -LiteralPath $releaseFile -Force
     }
-    Move-Item -LiteralPath (Join-Path $outputDir "Mini-KVM.exe") -Destination $releaseFile
+    Move-Item -LiteralPath (Join-Path $outputDir $executableName) -Destination $releaseFile
     Write-BuildOutput "Build succeeded: $releaseFile"
 }
 catch {

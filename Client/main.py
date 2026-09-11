@@ -11,6 +11,7 @@ import qdarktheme
 import win32api
 import win32con
 import yaml
+from clipboard_dialog import ClipboardDialog
 from default import default_config
 from loguru import logger
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, QTranslator, Signal
@@ -136,6 +137,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.audio_frame_size = 0
         self.audio_max_pending = 0
         self.device_connected = False
+        self.clipboard_dialog = None
+        self._clipboard_restore_hook = False
 
         # 子窗口
         self.device_setup_dialog = MyDeviceSetupDialog()
@@ -199,6 +202,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.device_setup_dialog.setWindowIcon(load_icon("import"))
 
         # 状态栏图标
+        self.statusbar_clipboard_btn = MyPushButton()
+        self.statusbar_clipboard_btn.setPixmap(load_pixmap("clipboard"))
+        self.statusbar_clipboard_btn.setToolTip(self.tr("Clipboard"))
         self.statusbar_lock_btn = MyPushButton()
         self.statusbar_lock_btn.setPixmap(load_pixmap("lock"))
         self.statusbar_lock_btn.setToolTip(self.tr("Lock remote screen"))
@@ -219,6 +225,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.statusbar_fullscreen_btn.setToolTip(self.tr("Fullscreen"))
 
         self.statusBar().setStyleSheet("padding: 0px;")
+        self.statusBar().addPermanentWidget(self.statusbar_clipboard_btn)
         self.statusBar().addPermanentWidget(self.statusbar_lock_btn)
         self.statusBar().addPermanentWidget(self.statusbar_screenshot_btn)
         self.statusBar().addPermanentWidget(self.statusbar_btn5)
@@ -227,6 +234,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.statusBar().addPermanentWidget(self.statusbar_icon1)
         self.statusBar().addPermanentWidget(self.statusbar_fullscreen_btn)
 
+        self.statusbar_clipboard_btn.clicked.connect(self.open_clipboard)
         self.statusbar_lock_btn.clicked.connect(self.lock_remote_screen)
         self.statusbar_screenshot_btn.clicked.connect(self.capture_screenshot)
         self.statusbar_btn5.clicked.connect(self.system_hook_func)
@@ -247,6 +255,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.action_Resize_window.setIcon(load_icon("resize"))
         self.actionKeep_ratio.setIcon(load_icon("ratio"))
         self.actionResetKeyboard.setIcon(load_icon("reload"))
+        self.actionClipboard.setIcon(load_icon("clipboard"))
         self.actionResetMouse.setIcon(load_icon("reload"))
         self.actionCapture_mouse.setIcon(load_icon("mouse"))
         self.actionRelease_mouse.setIcon(load_icon("mouse-off"))
@@ -307,6 +316,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.actionRelease_mouse.triggered.connect(self.release_mouse)
         self.actionCapture_mouse.triggered.connect(self.capture_mouse)
         self.actionResetKeyboard.triggered.connect(lambda: self.reset_keymouse(1))
+        self.actionClipboard.triggered.connect(self.open_clipboard)
         self.actionResetMouse.triggered.connect(lambda: self.reset_keymouse(3))
         self.actionReload_MCU.triggered.connect(lambda: self.reset_keymouse(2))
 
@@ -323,6 +333,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.audio_checkbox_switch()
 
         # 设置聚焦方式
+        self.statusbar_clipboard_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.statusbar_lock_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.statusbar_screenshot_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.statusbar_btn5.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -379,6 +390,11 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     }
 
     def hook_keyboard_down_event(self, event):
+        if (
+            self.clipboard_dialog is not None
+            and self.clipboard_dialog.isActiveWindow()
+        ):
+            return True
         logger.debug(f"Hook: {event.Key} {event.ScanCode}")
         if (
             self._local_screenshot_trigger
@@ -395,6 +411,11 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         return False
 
     def hook_keyboard_up_event(self, event):
+        if (
+            self.clipboard_dialog is not None
+            and self.clipboard_dialog.isActiveWindow()
+        ):
+            return True
         if (
             self._local_screenshot_trigger
             and getattr(event, "KeyID", None) == win32con.VK_SNAPSHOT
@@ -734,6 +755,59 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         win32api.keybd_event(win32con.VK_SNAPSHOT, 0, win32con.KEYEVENTF_KEYUP, 0)
         QTimer.singleShot(100, self._clear_local_screenshot_trigger)
         self.statusBar().showMessage(self.tr("Local Print Screen triggered"))
+
+    def open_clipboard(self):
+        if self.clipboard_dialog is None:
+            self.clipboard_dialog = ClipboardDialog(
+                self._send_clipboard_report, lambda: self.device_connected, self
+            )
+            self.clipboard_dialog.setWindowIcon(load_icon("clipboard"))
+            self.clipboard_dialog.finished.connect(self._clipboard_closed)
+        if self.clipboard_dialog.isVisible():
+            self.clipboard_dialog.raise_()
+            self.clipboard_dialog.activateWindow()
+            return
+        self._clipboard_restore_hook = self.hook_state
+        self.set_system_hook(False)
+        self.release_mouse()
+        self._restore_track = False
+        self.hook_pressed_keys.clear()
+        kb_buffer[:] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        if self.device_connected:
+            self.reset_keymouse(1)
+        self.clipboard_dialog.show()
+        dialog_frame = self.clipboard_dialog.frameGeometry()
+        corner = self.mapToGlobal(self.rect().bottomRight())
+        available = self.screen().availableGeometry()
+        self.clipboard_dialog.move(
+            max(
+                available.left(),
+                min(
+                    corner.x() - dialog_frame.width() - 12,
+                    available.right() - dialog_frame.width() + 1,
+                ),
+            ),
+            max(
+                available.top(),
+                min(
+                    corner.y() - dialog_frame.height() - 12,
+                    available.bottom() - dialog_frame.height() + 1,
+                ),
+            ),
+        )
+        self.clipboard_dialog.editor.setFocus()
+
+    def _send_clipboard_report(self, report):
+        if not self.device_connected:
+            return False
+        if hid_def.hid_report(report) != 0:
+            self.device_event_handle("hid_error")
+            return False
+        return True
+
+    def _clipboard_closed(self, result):
+        self.set_system_hook(self._clipboard_restore_hook)
+        self._clipboard_restore_hook = False
 
     def lock_remote_screen(self):
         if not self.device_connected:
@@ -1265,6 +1339,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         super().changeEvent(event)
         if not getattr(self, "status", {}).get("init_ok"):
             return
+        if self.clipboard_dialog is not None and self.clipboard_dialog.sending:
+            return
         if not self.isActiveWindow():  # 窗口失去焦点时重置键盘，防止卡键
             self.reset_keymouse(1)
 
@@ -1588,6 +1664,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.keyPress(event.nativeScanCode())
 
     def keyPress(self, scancode: int):
+        if self.clipboard_dialog is not None and (
+            self.clipboard_dialog.isActiveWindow() or self.clipboard_dialog.sending
+        ):
+            return
         if scancode == 0x0057:  # F11
             self.fullscreen_func()
             return
@@ -1606,6 +1686,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.keyRelease(event.nativeScanCode())
 
     def keyRelease(self, scancode: int):
+        if self.clipboard_dialog is not None and (
+            self.clipboard_dialog.isActiveWindow() or self.clipboard_dialog.sending
+        ):
+            return
         if scancode == 0x0057:  # F11 is reserved for fullscreen
             return
         if scancode == 0x0138:  # Right Alt is reserved for mouse release
@@ -1635,6 +1719,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                     logger.error(
                         f"Unable to save close confirmation preference: {error}"
                     )
+        if self.clipboard_dialog is not None:
+            self._clipboard_restore_hook = False
+            self.clipboard_dialog.reject()
         self.mouse_action_timer.stop()
         self.mouse_scroll_timer.stop()
         self.check_device_timer.stop()

@@ -53,10 +53,11 @@ def keyboard_report(modifier=0, key=0):
 
 
 class ClipboardDialog(QDialog):
-    def __init__(self, send_report, is_connected, parent=None):
+    def __init__(self, send_report, is_connected, parent=None, cancel_pending=None):
         super().__init__(parent)
         self.send_report = send_report
         self.is_connected = is_connected
+        self.cancel_pending = cancel_pending
         self.setWindowTitle(self.tr("Clipboard"))
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.resize(420, 280)
@@ -165,6 +166,8 @@ class ClipboardDialog(QDialog):
 
     def stop_sending(self):
         if self.sending:
+            if self.cancel_pending is not None:
+                self.cancel_pending()
             self._finish(self.tr("Sending stopped."))
 
     def done(self, result):

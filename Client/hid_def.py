@@ -13,12 +13,20 @@ def set_verbose(verbose):
     VERBOSE = verbose
 
 
-h = hid.device()
+h = None
+
+
+def close_usb():
+    global h
+    if h is not None:
+        h.close()
+        h = None
 
 
 # 初始化HID设备
 def init_usb(vendor_id, usage_page):
     global h
+    close_usb()
     h = hid.device()
     # h.close()
     device_path = None
@@ -38,6 +46,8 @@ def init_usb(vendor_id, usage_page):
 
 
 def check_connection() -> bool:
+    if h is None:
+        return False
     try:
         h.read(1)
         return True
@@ -47,12 +57,16 @@ def check_connection() -> bool:
 
 # 读写HID设备
 def hid_report(buffer):
+    if h is None:
+        return 1
     buffer = buffer[-1:] + buffer[:-1]
     buffer[0] = 0
     if VERBOSE:
         logger.debug(f"hid < {buffer}")
     try:
-        h.write(buffer)
+        # Windows HIDAPI can pad short reports to the descriptor's report size.
+        if h.write(buffer) < len(buffer):
+            return 1
     except (OSError, ValueError):
         logger.error("Error writing data to device")
         return 1

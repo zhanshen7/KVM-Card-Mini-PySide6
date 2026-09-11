@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import tempfile
@@ -13,8 +14,10 @@ import win32con
 import yaml
 from clipboard_dialog import ClipboardDialog
 from default import default_config
+from hid_worker import HidWorker
+from latest_video import LatestVideo
 from loguru import logger
-from PySide6.QtCore import QPoint, QSize, Qt, QTimer, QTranslator, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, QTimer, QTranslator, Signal, Slot
 from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QPixmap, QSurfaceFormat
 from PySide6.QtMultimedia import (
     QAudioFormat,
@@ -125,6 +128,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.setupUi(self)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
+        self.latest_video = None
+        self._closing = False
+        self._close_ready = False
         self.camera = None
         self.capture_session = None
         self.camera_opened = False
@@ -159,12 +165,13 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.config.setdefault("mouse_report_freq", 125)
             self.audio_config.setdefault("buffer_ms", 40)
             self.relative_mouse_speed = self.config["relative_mouse_speed"]
-            if self.config["mouse_report_freq"] != 0:
-                self.mouse_report_interval = 1000 / self.config["mouse_report_freq"]
-                self.dynamic_mouse_report_interval = False
-            else:
-                self.mouse_report_interval = 10
-                self.dynamic_mouse_report_interval = True
+            # Legacy 0 (video-dependent rate) now uses the independent 125 Hz default.
+            report_freq = float(self.config["mouse_report_freq"]) or 125
+            if not math.isfinite(report_freq) or report_freq < 0:
+                raise ValueError(
+                    "mouse_report_freq must be a positive finite number or 0"
+                )
+            self.mouse_report_interval = max(1, math.ceil(1000 / report_freq))
         except (
             KeyError,
             OSError,
@@ -348,6 +355,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.check_device_timer.timeout.connect(self.check_device_status)
         self.check_device_timer.start(1000)
 
+        self.hid_worker = HidWorker(self)
+        self.hid_worker.device_event.connect(self._hid_device_event)
+        self.hid_worker.finished.connect(self._hid_finished)
+        self.hid_worker.start()
         self.reset_keymouse(4)
 
         # self.setMouseTracking(True)
@@ -361,7 +372,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.rel_y = 0
         self._mouse_report_timer = QTimer(self)
         self._mouse_report_timer.timeout.connect(self.mouse_report_timeout)
-        self._mouse_report_timer.start(self.mouse_report_interval)
+        self._mouse_report_timer.setSingleShot(True)
+        self._mouse_report_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._last_motion_sent = float("-inf")
         self._hid_signal.connect(self.hid_report)
 
         self.hook_state = False
@@ -390,10 +403,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     }
 
     def hook_keyboard_down_event(self, event):
-        if (
-            self.clipboard_dialog is not None
-            and self.clipboard_dialog.isActiveWindow()
-        ):
+        if self.clipboard_dialog is not None and self.clipboard_dialog.isActiveWindow():
             return True
         logger.debug(f"Hook: {event.Key} {event.ScanCode}")
         if (
@@ -411,10 +421,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         return False
 
     def hook_keyboard_up_event(self, event):
-        if (
-            self.clipboard_dialog is not None
-            and self.clipboard_dialog.isActiveWindow()
-        ):
+        if self.clipboard_dialog is not None and self.clipboard_dialog.isActiveWindow():
             return True
         if (
             self._local_screenshot_trigger
@@ -759,7 +766,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     def open_clipboard(self):
         if self.clipboard_dialog is None:
             self.clipboard_dialog = ClipboardDialog(
-                self._send_clipboard_report, lambda: self.device_connected, self
+                self._send_clipboard_report,
+                lambda: self.device_connected,
+                self,
+                cancel_pending=self.hid_worker.cancel_clipboard,
             )
             self.clipboard_dialog.setWindowIcon(load_icon("clipboard"))
             self.clipboard_dialog.finished.connect(self._clipboard_closed)
@@ -800,10 +810,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     def _send_clipboard_report(self, report):
         if not self.device_connected:
             return False
-        if hid_def.hid_report(report) != 0:
-            self.device_event_handle("hid_error")
-            return False
-        return True
+        return self.hid_worker.submit(report, clipboard=True)
 
     def _clipboard_closed(self, result):
         self.set_system_hook(self._clipboard_restore_hook)
@@ -923,6 +930,15 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     def _teardown_media(self):
         """Stop and dispose of all video and direct-PCM audio objects."""
         self._stop_direct_audio()
+        if self.latest_video is not None:
+            self.latest_video.stop()
+            logger.debug(
+                f"Video frames: received={self.latest_video.received}, "
+                f"replaced={self.latest_video.replaced}, "
+                f"submitted={self.latest_video.presented}"
+            )
+            self.latest_video.deleteLater()
+            self.latest_video = None
 
         camera = self.camera
         capture_session = self.capture_session
@@ -1017,7 +1033,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
 
         self.capture_session = QMediaCaptureSession()
         self.capture_session.setCamera(self.camera)
-        self.capture_session.setVideoOutput(self.videoWidget)
+        self.latest_video = LatestVideo(self.videoWidget.videoSink(), self)
+        self.capture_session.setVideoSink(self.latest_video.sink)
 
         if self.device_setup_dialog.checkBoxAudio.isChecked():
             if not self._start_direct_audio():
@@ -1049,12 +1066,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.setCentralWidget(self.videoWidget)
             self.disconnect_label.hide()
             self.videoWidget.show()
+            self.latest_video.sync_rhi()
             self.setWindowTitle(
                 f"USB KVM Client - {self.video_config['resolution_X']}x{self.video_config['resolution_Y']} @ {fps:.1f}"
             )
-            if self.dynamic_mouse_report_interval and fps > 0:
-                self.mouse_report_interval = 1000 / fps
-                self._mouse_report_timer.setInterval(round(self.mouse_report_interval))
         else:
             if (
                 self.camera is None
@@ -1085,6 +1100,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.statusbar_icon3.setPixmap(load_pixmap("mouse-off"))
 
     def _clear_mouse_state(self):
+        self._mouse_report_timer.stop()
+        self.hid_worker.discard_motion()
+        self._last_motion_sent = float("-inf")
         mouse_buffer[2:] = [0] * (len(mouse_buffer) - 2)
         mouse_buffer_rel[2:] = [0] * (len(mouse_buffer_rel) - 2)
         self.rel_x = 0
@@ -1144,39 +1162,42 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
 
     # 重置键盘鼠标
     def reset_keymouse(self, s):
-        if s == 1:  # keyboard
-            for i in range(1, len(kb_buffer)):
-                kb_buffer[i] = 0
-            hidinfo = hid_def.hid_report(kb_buffer)
-            if hidinfo == 1 or hidinfo == 4:
-                self.device_event_handle("hid_error")
-            elif hidinfo == 0:
-                self.device_event_handle("hid_ok")
-        elif s == 2:  # MCU
-            hidinfo = hid_def.hid_report([4, 0])
-            if hidinfo == 1 or hidinfo == 4:
-                self.device_event_handle("hid_error")
-            elif hidinfo == 0:
-                self.device_event_handle("hid_ok")
+        if s == 1:
+            kb_buffer[1:] = [0] * (len(kb_buffer) - 1)
+            self.hid_worker.submit(kb_buffer)
+        elif s == 2:
+            self.hid_worker.submit([4, 0])
             self.statusbar_icon2.setPixmap(load_pixmap("keyboard-off"))
             self.status["mouse_capture"] = False
-            self.statusbar_icon3.setPixmap(load_pixmap("mouse-off"))
-        elif s == 3:  # mouse
             self._clear_mouse_state()
-            hidinfos = (
-                hid_def.hid_report(mouse_buffer),
-                hid_def.hid_report(mouse_buffer_rel),
-            )
-            if any(hidinfo in (1, 4) for hidinfo in hidinfos):
-                self.device_event_handle("hid_error")
-            elif any(hidinfo == 0 for hidinfo in hidinfos):
-                self.device_event_handle("hid_ok")
-        elif s == 4:  # hid
-            hid_code = hid_def.init_usb(hid_def.vendor_id, hid_def.usage_page)
-            if hid_code == 0:
-                self.device_event_handle("hid_init_ok")
-            else:
-                self.device_event_handle("hid_init_error")
+            self.statusbar_icon3.setPixmap(load_pixmap("mouse-off"))
+        elif s == 3:
+            self._clear_mouse_state()
+            self.hid_worker.submit(mouse_buffer)
+            self.hid_worker.submit(mouse_buffer_rel)
+        elif s == 4:
+            if hasattr(self, "_mouse_report_timer"):
+                self._clear_mouse_state()
+            kb_buffer[1:] = [0] * (len(kb_buffer) - 1)
+            self.device_connected = False
+            self.hid_worker.reconnect()
+
+    @Slot(str)
+    def _hid_device_event(self, event):
+        if self._closing:
+            return
+        self.device_event_handle(event)
+        if event in ("hid_error", "hid_init_error", "device_disconnect"):
+            self._clear_mouse_state()
+            kb_buffer[1:] = [0] * (len(kb_buffer) - 1)
+            if self.clipboard_dialog is not None:
+                self.clipboard_dialog.stop_sending()
+
+    @Slot()
+    def _hid_finished(self):
+        if self._closing:
+            self._close_ready = True
+            self.close()
 
     # 设备事件处理
     def device_event_handle(self, s):
@@ -1237,8 +1258,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
 
     # 检查连接状态
     def check_device_status(self):
-        if self.device_connected and not hid_def.check_connection():
-            self.device_event_handle("device_disconnect")
+        if self.device_connected:
+            self.hid_worker.check_connection()
         # if self.camera_opened:
         #     if self.camera.availability() != QMultimedia.Available:
         #         self.device_event_handle("video_disconnect")
@@ -1262,6 +1283,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.statusbar_btn5.setPixmap(load_pixmap("hook-off"))
 
     def relative_mouse_func(self):
+        self.reset_keymouse(3)
         self.status["relative_mouse"] = not self.status["relative_mouse"]
         self.set_checked(self.actionRelative_mouse, self.status["relative_mouse"])
         message = self.tr("Relative mouse: ") + str_bool(self.status["relative_mouse"])
@@ -1379,6 +1401,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             buffer = mouse_buffer
         else:
             buffer = mouse_buffer_rel
+        self._flush_motion()
         buffer[2] = buffer[2] | self.mouseButton_to_int(event.button())
         self._hid_signal.emit(buffer)
 
@@ -1390,9 +1413,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             buffer = mouse_buffer
         else:
             buffer = mouse_buffer_rel
-        buffer[2] = buffer[2] ^ self.mouseButton_to_int(event.button())
-        if buffer[2] < 0 or buffer[2] > 7:
-            buffer[2] = 0
+        self._flush_motion()
+        buffer[2] &= ~self.mouseButton_to_int(event.button())
         self._hid_signal.emit(buffer)
 
     # 鼠标滚动事件
@@ -1405,6 +1427,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         else:
             buffer = mouse_buffer_rel
             bit = 5
+        self._flush_motion()
         if event.angleDelta().y() == 120:
             buffer[bit] = 0x01
         elif event.angleDelta().y() == -120:
@@ -1412,6 +1435,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         else:
             buffer[bit] = 0
         self._hid_signal.emit(buffer)
+        buffer[bit] = 0
         if self.mouse_scroll_timer.isActive():
             self.mouse_scroll_timer.stop()
         self.mouse_scroll_timer.start(100)
@@ -1435,9 +1459,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.mouse_action_timer.stop()
 
     def hid_report(self, buf: list[int]):
-        hidinfo = hid_def.hid_report(buf)
-        if hidinfo == 1 or hidinfo == 4:
-            self.device_event_handle("hid_error")
+        if not self._closing:
+            self.hid_worker.submit(buf)
 
     def mouseMoveEvent(self, event):
         p = event.position().toPoint()
@@ -1545,6 +1568,19 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 self._last_mouse_pos = middle_pos
                 QCursor.setPos(middle_pos)
 
+        if self._new_mouse_report:
+            self._schedule_motion()
+
+    def _schedule_motion(self):
+        remaining = (
+            self.mouse_report_interval
+            - (time.perf_counter() - self._last_motion_sent) * 1000
+        )
+        if remaining <= 0:
+            self._flush_motion()
+        elif not self._mouse_report_timer.isActive():
+            self._mouse_report_timer.start(max(1, math.ceil(remaining)))
+
     def leaveEvent(self, event):
         if getattr(self, "status", {}).get("fullscreen"):
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -1552,19 +1588,31 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         super().leaveEvent(event)
 
     def mouse_report_timeout(self):
+        self._schedule_motion()
+
+    def _flush_motion(self):
+        self._mouse_report_timer.stop()
+        if not self._new_mouse_report:
+            return
+        if not self.status["mouse_capture"] or not self.device_connected:
+            self._clear_mouse_state()
+            return
         if self._new_mouse_report == 1:
-            self._hid_signal.emit(mouse_buffer)
-        elif self._new_mouse_report == 2:
-            x_hid = max(min(round(self.rel_x), 127), -127)
-            y_hid = max(min(round(self.rel_y), 127), -127)
-            self.rel_x -= x_hid
-            self.rel_y -= y_hid
-            mouse_buffer_rel[3] = x_hid & 0xFF
-            mouse_buffer_rel[4] = y_hid & 0xFF
-            self._hid_signal.emit(mouse_buffer_rel)
-            mouse_buffer_rel[3] = 0
-            mouse_buffer_rel[4] = 0
-        self._new_mouse_report = 0
+            report = mouse_buffer.copy()
+            report[7] = 0  # Wheel events are sent separately, never replayed by motion.
+            self.hid_worker.submit(report, motion=True)
+            self._new_mouse_report = 0
+        else:
+            # Preserve the entire accumulated delta. The worker splits it into USB packets.
+            dx, dy = round(self.rel_x), round(self.rel_y)
+            self.rel_x -= dx
+            self.rel_y -= dy
+            if dx or dy:
+                report = mouse_buffer_rel.copy()
+                report[3:6] = [0, 0, 0]
+                self.hid_worker.submit(report, motion=True, delta=(dx, dy))
+            self._new_mouse_report = 0
+        self._last_motion_sent = time.perf_counter()
 
     scan_to_b2: ClassVar[dict[int, int]] = {
         0x001D: 1,  # Left Control
@@ -1697,6 +1745,12 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.update_kb(scancode, False)
 
     def closeEvent(self, event):
+        if self._close_ready:
+            super().closeEvent(event)
+            return
+        if self._closing:
+            event.ignore()
+            return
         if self.config.get("confirm_before_close", True):
             close_dialog = QMessageBox(self)
             close_dialog.setIcon(QMessageBox.Icon.Question)
@@ -1727,11 +1781,15 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.check_device_timer.stop()
         self._mouse_report_timer.stop()
         self.set_system_hook(False)
-        if self.device_connected:
-            self.reset_keymouse(1)
-            self.reset_keymouse(3)
+        self._closing = True
         self.set_device(False)
-        super().closeEvent(event)
+        self.check_device_timer.stop()
+        self.setEnabled(False)
+        self.hid_worker.shutdown()
+        # Keep Qt alive while the worker releases keys and closes its USB handle.
+        event.ignore()
+        if self.hid_worker.isFinished():
+            self._hid_finished()
 
     def focusInEvent(self, event):
         if self._restore_track:

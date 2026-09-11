@@ -12,17 +12,16 @@ import qdarktheme
 import win32api
 import win32con
 import yaml
+from audio_stream import AudioStream
 from clipboard_dialog import ClipboardDialog
 from default import default_config
 from hid_worker import HidWorker
+from keyboard_report import KeyboardState
 from latest_video import LatestVideo
 from loguru import logger
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, QTranslator, Signal, Slot
 from PySide6.QtGui import QCursor, QGuiApplication, QIcon, QPixmap, QSurfaceFormat
 from PySide6.QtMultimedia import (
-    QAudioFormat,
-    QAudioSink,
-    QAudioSource,
     QCamera,
     QMediaCaptureSession,
     QMediaDevices,
@@ -44,9 +43,6 @@ from ui import (
     main_ui,
 )
 
-kb_buffer = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-mouse_buffer = [2, 0, 0, 0, 0, 0, 0, 0, 0]
-mouse_buffer_rel = [7, 0, 0, 0, 0, 0, 0, 0, 0]
 PATH = os.path.dirname(os.path.abspath(__file__))
 ARGV_PATH = os.path.dirname(os.path.abspath(sys.argv[0]))
 
@@ -135,13 +131,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.capture_session = None
         self.camera_opened = False
         self.camera_info = None
-        self.audio_source = None
-        self.audio_sink = None
-        self.audio_source_device = None
-        self.audio_sink_device = None
-        self.audio_pending = bytearray()
-        self.audio_frame_size = 0
-        self.audio_max_pending = 0
+        self.audio_stream = AudioStream(self)
+        self.mouse_buffer = [2] + [0] * 8
+        self.mouse_buffer_rel = [7] + [0] * 8
         self.device_connected = False
         self.clipboard_dialog = None
         self._clipboard_restore_hook = False
@@ -189,6 +181,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 ),
             )
             sys.exit(1)
+        self.keyboard = KeyboardState(self.keyboard_scancode2hid)
+
         # 加载配置文件
         self.status = {
             "fullscreen": False,
@@ -209,46 +203,27 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.device_setup_dialog.setWindowIcon(load_icon("import"))
 
         # 状态栏图标
-        self.statusbar_clipboard_btn = MyPushButton()
-        self.statusbar_clipboard_btn.setPixmap(load_pixmap("clipboard"))
-        self.statusbar_clipboard_btn.setToolTip(self.tr("Clipboard"))
-        self.statusbar_lock_btn = MyPushButton()
-        self.statusbar_lock_btn.setPixmap(load_pixmap("lock"))
-        self.statusbar_lock_btn.setToolTip(self.tr("Lock remote screen"))
-        self.statusbar_screenshot_btn = MyPushButton()
-        self.statusbar_screenshot_btn.setPixmap(load_pixmap("capture"))
-        self.statusbar_screenshot_btn.setToolTip(self.tr("Screenshot"))
-        self.statusbar_btn5 = MyPushButton()
-        self.statusbar_btn5.setPixmap(load_pixmap("hook-off"))
-
-        self.statusbar_icon1 = MyPushButton()
-        self.statusbar_icon2 = MyPushButton()
-        self.statusbar_icon3 = MyPushButton()
-        self.statusbar_icon1.setPixmap(load_pixmap("video-off"))
-        self.statusbar_icon2.setPixmap(load_pixmap("keyboard-off"))
-        self.statusbar_icon3.setPixmap(load_pixmap("mouse-off"))
-        self.statusbar_fullscreen_btn = MyPushButton()
-        self.statusbar_fullscreen_btn.setPixmap(load_pixmap("fullscreen"))
-        self.statusbar_fullscreen_btn.setToolTip(self.tr("Fullscreen"))
-
         self.statusBar().setStyleSheet("padding: 0px;")
-        self.statusBar().addPermanentWidget(self.statusbar_clipboard_btn)
-        self.statusBar().addPermanentWidget(self.statusbar_lock_btn)
-        self.statusBar().addPermanentWidget(self.statusbar_screenshot_btn)
-        self.statusBar().addPermanentWidget(self.statusbar_btn5)
-        self.statusBar().addPermanentWidget(self.statusbar_icon2)
-        self.statusBar().addPermanentWidget(self.statusbar_icon3)
-        self.statusBar().addPermanentWidget(self.statusbar_icon1)
-        self.statusBar().addPermanentWidget(self.statusbar_fullscreen_btn)
-
-        self.statusbar_clipboard_btn.clicked.connect(self.open_clipboard)
-        self.statusbar_lock_btn.clicked.connect(self.lock_remote_screen)
-        self.statusbar_screenshot_btn.clicked.connect(self.capture_screenshot)
-        self.statusbar_btn5.clicked.connect(self.system_hook_func)
-        self.statusbar_icon1.clicked.connect(self.device_config)
-        self.statusbar_icon2.clicked.connect(lambda: self.reset_keymouse(4))
-        self.statusbar_icon3.clicked.connect(self.toggle_mouse_capture)
-        self.statusbar_fullscreen_btn.clicked.connect(self.fullscreen_func)
+        self.statusbar_clipboard_btn = self._add_status_button(
+            "clipboard", self.open_clipboard, self.tr("Clipboard")
+        )
+        self.statusbar_lock_btn = self._add_status_button(
+            "lock", self.lock_remote_screen, self.tr("Lock remote screen")
+        )
+        self.statusbar_screenshot_btn = self._add_status_button(
+            "capture", self.capture_screenshot, self.tr("Screenshot")
+        )
+        self.statusbar_btn5 = self._add_status_button("hook-off", self.system_hook_func)
+        self.statusbar_icon2 = self._add_status_button(
+            "keyboard-off", lambda: self.reset_keymouse(4)
+        )
+        self.statusbar_icon3 = self._add_status_button(
+            "mouse-off", self.toggle_mouse_capture
+        )
+        self.statusbar_icon1 = self._add_status_button("video-off", self.device_config)
+        self.statusbar_fullscreen_btn = self._add_status_button(
+            "fullscreen", self.fullscreen_func, self.tr("Fullscreen")
+        )
 
         # 菜单栏图标
         self.action_video_devices.setIcon(load_icon("import"))
@@ -339,16 +314,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         )
         self.audio_checkbox_switch()
 
-        # 设置聚焦方式
-        self.statusbar_clipboard_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.statusbar_lock_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.statusbar_screenshot_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.statusbar_btn5.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.statusbar_icon1.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.statusbar_icon2.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.statusbar_icon3.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.statusbar_fullscreen_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
         self.mouse_action_timer = QTimer(self)
         self.mouse_action_timer.timeout.connect(self.mouse_action_timeout)
         self.check_device_timer = QTimer(self)
@@ -361,8 +326,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.hid_worker.start()
         self.reset_keymouse(4)
 
-        # self.setMouseTracking(True)
-
         self.mouse_scroll_timer = QTimer(self)
         self.mouse_scroll_timer.timeout.connect(self.mouse_scroll_stop)
 
@@ -371,7 +334,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.rel_x = 0
         self.rel_y = 0
         self._mouse_report_timer = QTimer(self)
-        self._mouse_report_timer.timeout.connect(self.mouse_report_timeout)
+        self._mouse_report_timer.timeout.connect(self._schedule_motion)
         self._mouse_report_timer.setSingleShot(True)
         self._mouse_report_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._last_motion_sent = float("-inf")
@@ -382,7 +345,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.hook_manager.KeyDown = self.hook_keyboard_down_event
         self.hook_manager.KeyUp = self.hook_keyboard_up_event
         self.pythoncom_timer = QTimer(self)
-        self.pythoncom_timer.timeout.connect(lambda: pythoncom.PumpWaitingMessages())
+        self.pythoncom_timer.timeout.connect(pythoncom.PumpWaitingMessages)
         self.hook_pressed_keys = []
         self._local_screenshot_trigger = False
 
@@ -402,6 +365,15 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         "Rwin": 0x015C,
     }
 
+    def _add_status_button(self, icon, callback, tooltip=""):
+        button = MyPushButton()
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setPixmap(load_pixmap(icon))
+        button.setToolTip(tooltip)
+        button.clicked.connect(callback)
+        self.statusBar().addPermanentWidget(button)
+        return button
+
     def hook_keyboard_down_event(self, event):
         if self.clipboard_dialog is not None and self.clipboard_dialog.isActiveWindow():
             return True
@@ -411,10 +383,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             and getattr(event, "KeyID", None) == win32con.VK_SNAPSHOT
         ):
             return True
-        if event.Key in self.code_remap:
-            scan_code = self.code_remap[event.Key]
-        else:
-            scan_code = event.ScanCode
+        scan_code = self.code_remap.get(event.Key, event.ScanCode)
         if scan_code not in self.hook_pressed_keys:
             self.hook_pressed_keys.append(scan_code)
             self.keyPress(scan_code)
@@ -428,10 +397,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             and getattr(event, "KeyID", None) == win32con.VK_SNAPSHOT
         ):
             return True
-        if event.Key in self.code_remap:
-            scan_code = self.code_remap[event.Key]
-        else:
-            scan_code = event.ScanCode
+        scan_code = self.code_remap.get(event.Key, event.ScanCode)
         self.keyRelease(scan_code)
         try:
             self.hook_pressed_keys.remove(scan_code)
@@ -451,7 +417,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         font.setBold(state)
         attr.setFont(font)
         if attr.isCheckable():
-            # attr.setChecked(bold)
             text = attr.text().replace(" ·", "")
             if state:
                 text += " ·"
@@ -463,56 +428,41 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             yaml.dump(self.configfile, f)
 
     def audio_checkbox_switch(self):
-        if self.device_setup_dialog.checkBoxAudio.isChecked():
-            self.device_setup_dialog.comboBox_4.show()
-            self.device_setup_dialog.comboBox_5.show()
-            self.device_setup_dialog.comboBox_audio_buffer.show()
-            self.device_setup_dialog.label_4.show()
-            self.device_setup_dialog.label_5.show()
-            self.device_setup_dialog.label_audio_buffer.show()
-            self.device_setup_dialog.label_7.show()
-            self.device_setup_dialog.setMaximumHeight(330)
-            self.device_setup_dialog.setMinimumHeight(330)
+        dialog = self.device_setup_dialog
+        enabled = dialog.checkBoxAudio.isChecked()
+        for widget in (
+            dialog.comboBox_4,
+            dialog.comboBox_5,
+            dialog.comboBox_audio_buffer,
+            dialog.label_4,
+            dialog.label_5,
+            dialog.label_audio_buffer,
+            dialog.label_7,
+        ):
+            widget.setVisible(enabled)
+        dialog.setFixedHeight(330 if enabled else 230)
+        if enabled:
             self.update_audio_devices()
-        else:
-            self.device_setup_dialog.comboBox_4.hide()
-            self.device_setup_dialog.comboBox_5.hide()
-            self.device_setup_dialog.comboBox_audio_buffer.hide()
-            self.device_setup_dialog.label_4.hide()
-            self.device_setup_dialog.label_5.hide()
-            self.device_setup_dialog.label_audio_buffer.hide()
-            self.device_setup_dialog.label_7.hide()
-            self.device_setup_dialog.setMaximumHeight(230)
-            self.device_setup_dialog.setMinimumHeight(230)
-        self.device_setup_dialog.adjustSize()
+        dialog.adjustSize()
 
     def update_audio_devices(self):
-        self.device_setup_dialog.comboBox_4.clear()
-        self.device_setup_dialog.comboBox_5.clear()
-        self.device_setup_dialog.comboBox_4.addItem("Default")
-        self.device_setup_dialog.comboBox_5.addItem("Default")
-        in_devices = QMediaDevices.audioInputs()
-        out_devices = QMediaDevices.audioOutputs()
-        devices = ["Default"]
-        for i in in_devices:
-            self.device_setup_dialog.comboBox_4.addItem(i.description())
-            devices.append(i.description())
-        if self.audio_config["audio_device_in"] in devices:
-            self.device_setup_dialog.comboBox_4.setCurrentText(
-                self.audio_config["audio_device_in"]
-            )
-        else:
-            self.device_setup_dialog.comboBox_4.setCurrentIndex(0)
-        devices = ["Default"]
-        for i in out_devices:
-            self.device_setup_dialog.comboBox_5.addItem(i.description())
-            devices.append(i.description())
-        if self.audio_config["audio_device_out"] in devices:
-            self.device_setup_dialog.comboBox_5.setCurrentText(
-                self.audio_config["audio_device_out"]
-            )
-        else:
-            self.device_setup_dialog.comboBox_5.setCurrentIndex(0)
+        dialog = self.device_setup_dialog
+        for combo_box, devices, selected in (
+            (
+                dialog.comboBox_4,
+                QMediaDevices.audioInputs(),
+                self.audio_config["audio_device_in"],
+            ),
+            (
+                dialog.comboBox_5,
+                QMediaDevices.audioOutputs(),
+                self.audio_config["audio_device_out"],
+            ),
+        ):
+            names = ["Default", *(device.description() for device in devices)]
+            combo_box.clear()
+            combo_box.addItems(names)
+            combo_box.setCurrentText(selected if selected in names else "Default")
         self.update_audio_buffer_options()
 
     def update_audio_buffer_options(self):
@@ -532,7 +482,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.device_setup_dialog.comboBox.clear()
         cameras = QMediaDevices.videoInputs()
         remember_name = self.video_config["device_name"]
-        # self.video_config["device_name"] = ""
         devices = []
         for camera in cameras:
             self.device_setup_dialog.comboBox.addItem(camera.description())
@@ -541,11 +490,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         if remember_name in devices:
             self.device_setup_dialog.comboBox.setCurrentText(remember_name)
             self.update_device_info()
-            resolution_str = (
-                str(self.video_config["resolution_X"])
-                + "x"
-                + str(self.video_config["resolution_Y"])
-            )
+            resolution_str = f"{self.video_config['resolution_X']}x{self.video_config['resolution_Y']}"
             self.device_setup_dialog.comboBox_2.setCurrentText(resolution_str)
             self.device_setup_dialog.comboBox_3.setCurrentText(
                 self.video_config["format"]
@@ -782,7 +727,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.release_mouse()
         self._restore_track = False
         self.hook_pressed_keys.clear()
-        kb_buffer[:] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        self.keyboard.reset()
         if self.device_connected:
             self.reset_keymouse(1)
         self.clipboard_dialog.show()
@@ -829,107 +774,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     def _clear_local_screenshot_trigger(self):
         self._local_screenshot_trigger = False
 
-    @staticmethod
-    def _audio_format_description(audio_format):
-        return (
-            f"{audio_format.sampleRate()} Hz, "
-            f"{audio_format.channelCount()} channel(s), "
-            f"{audio_format.sampleFormat().name}"
-        )
-
-    def _common_audio_format(self):
-        """Return a format accepted natively by both selected audio devices."""
-        candidates = [
-            self.audio_in_device.preferredFormat(),
-            self.audio_out_device.preferredFormat(),
-        ]
-        for sample_rate in (48000, 44100):
-            for channel_count in (2, 1):
-                for sample_format in (
-                    QAudioFormat.SampleFormat.Int16,
-                    QAudioFormat.SampleFormat.Float,
-                ):
-                    audio_format = QAudioFormat()
-                    audio_format.setSampleRate(sample_rate)
-                    audio_format.setChannelCount(channel_count)
-                    audio_format.setSampleFormat(sample_format)
-                    candidates.append(audio_format)
-        for audio_format in candidates:
-            if (
-                audio_format.isValid()
-                and self.audio_in_device.isFormatSupported(audio_format)
-                and self.audio_out_device.isFormatSupported(audio_format)
-            ):
-                return audio_format
-        return None
-
-    def _pump_audio(self):
-        """Move PCM from capture to playback without changing its format."""
-        if self.audio_source_device is None or self.audio_sink_device is None:
-            return
-        data = self.audio_source_device.readAll().data()
-        if data:
-            self.audio_pending.extend(data)
-        if len(self.audio_pending) > self.audio_max_pending:
-            dropped = len(self.audio_pending) - self.audio_max_pending
-            dropped -= dropped % self.audio_frame_size
-            if dropped:
-                del self.audio_pending[:dropped]
-                logger.warning(f"Audio buffer overflow: dropped {dropped} bytes")
-        while self.audio_pending:
-            written = self.audio_sink_device.write(bytes(self.audio_pending))
-            if written <= 0:
-                break
-            del self.audio_pending[:written]
-
-    def _start_direct_audio(self):
-        audio_format = self.audio_format
-        if audio_format is None:
-            return False
-        buffer_ms = max(20, min(int(self.audio_config.get("buffer_ms", 40)), 120))
-        self.audio_frame_size = audio_format.bytesPerFrame()
-        buffer_size = (
-            audio_format.sampleRate() * self.audio_frame_size * buffer_ms // 1000
-        )
-        self.audio_max_pending = buffer_size * 2
-        self.audio_source = QAudioSource(self.audio_in_device, audio_format, self)
-        self.audio_sink = QAudioSink(self.audio_out_device, audio_format, self)
-        self.audio_source.setBufferSize(buffer_size)
-        self.audio_sink.setBufferSize(buffer_size)
-        self.audio_source_device = self.audio_source.start()
-        self.audio_sink_device = self.audio_sink.start()
-        if self.audio_source_device is None or self.audio_sink_device is None:
-            logger.error(
-                f"Unable to start direct audio: input={self.audio_source.error().name}, "
-                f"output={self.audio_sink.error().name}"
-            )
-            self._stop_direct_audio()
-            return False
-        self.audio_source_device.readyRead.connect(self._pump_audio)
-        logger.info(
-            "Direct audio started: "
-            f"{self.audio_in_device.description()} -> "
-            f"{self.audio_out_device.description()} "
-            f"({self._audio_format_description(audio_format)}, {buffer_ms} ms)"
-        )
-        return True
-
-    def _stop_direct_audio(self):
-        if self.audio_source is not None:
-            self.audio_source.stop()
-            self.audio_source.deleteLater()
-        if self.audio_sink is not None:
-            self.audio_sink.stop()
-            self.audio_sink.deleteLater()
-        self.audio_source = None
-        self.audio_sink = None
-        self.audio_source_device = None
-        self.audio_sink_device = None
-        self.audio_pending.clear()
-
     def _teardown_media(self):
         """Stop and dispose of all video and direct-PCM audio objects."""
-        self._stop_direct_audio()
+        self.audio_stream.stop()
         if self.latest_video is not None:
             self.latest_video.stop()
             logger.debug(
@@ -951,6 +798,14 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         if camera is not None:
             camera.stop()
             camera.deleteLater()
+
+    @staticmethod
+    def _find_audio_device(name, devices, default_device):
+        if name == "Default":
+            return default_device()
+        return next(
+            (device for device in devices if device.description() == name), None
+        )
 
     # 初始化指定配置视频设备
     def setup_device(self):
@@ -990,33 +845,23 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         if self.device_setup_dialog.checkBoxAudio.isChecked():
             in_devices = QMediaDevices.audioInputs()
             out_devices = QMediaDevices.audioOutputs()
-            in_device_name = self.audio_config["audio_device_in"]
-            out_device_name = self.audio_config["audio_device_out"]
-            if in_device_name == "Default":
-                in_device = QMediaDevices.defaultAudioInput()
-            else:
-                for i in in_devices:
-                    if i.description() == in_device_name:
-                        in_device = i
-                        break
-                else:
-                    in_device = None
-            if out_device_name == "Default":
-                out_device = QMediaDevices.defaultAudioOutput()
-            else:
-                for i in out_devices:
-                    if i.description() == out_device_name:
-                        out_device = i
-                        break
-                else:
-                    out_device = None
+            in_device = self._find_audio_device(
+                self.audio_config["audio_device_in"],
+                in_devices,
+                QMediaDevices.defaultAudioInput,
+            )
+            out_device = self._find_audio_device(
+                self.audio_config["audio_device_out"],
+                out_devices,
+                QMediaDevices.defaultAudioOutput,
+            )
             if in_device is None or out_device is None:
                 self._teardown_media()
                 self.video_alert(self.tr("Audio device not found"))
                 return False
             self.audio_in_device = in_device
             self.audio_out_device = out_device
-            self.audio_format = self._common_audio_format()
+            self.audio_format = AudioStream.common_format(in_device, out_device)
             if self.audio_format is None:
                 self._teardown_media()
                 self.video_alert(
@@ -1037,7 +882,12 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.capture_session.setVideoSink(self.latest_video.sink)
 
         if self.device_setup_dialog.checkBoxAudio.isChecked():
-            if not self._start_direct_audio():
+            if not self.audio_stream.start(
+                self.audio_in_device,
+                self.audio_out_device,
+                self.audio_format,
+                self.audio_config.get("buffer_ms", 40),
+            ):
                 self._teardown_media()
                 self.video_alert(self.tr("Audio stream could not be opened"))
                 return False
@@ -1074,8 +924,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             if (
                 self.camera is None
                 and self.capture_session is None
-                and self.audio_source is None
-                and self.audio_sink is None
+                and not self.audio_stream.has_streams
             ):
                 return
             self._teardown_media()
@@ -1095,16 +944,16 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.status["mouse_capture"] = False
         self._clear_mouse_state()
         if self.device_connected:
-            self._hid_signal.emit(mouse_buffer.copy())
-            self._hid_signal.emit(mouse_buffer_rel.copy())
+            self._hid_signal.emit(self.mouse_buffer.copy())
+            self._hid_signal.emit(self.mouse_buffer_rel.copy())
         self.statusbar_icon3.setPixmap(load_pixmap("mouse-off"))
 
     def _clear_mouse_state(self):
         self._mouse_report_timer.stop()
         self.hid_worker.discard_motion()
         self._last_motion_sent = float("-inf")
-        mouse_buffer[2:] = [0] * (len(mouse_buffer) - 2)
-        mouse_buffer_rel[2:] = [0] * (len(mouse_buffer_rel) - 2)
+        self.mouse_buffer[2:] = [0] * (len(self.mouse_buffer) - 2)
+        self.mouse_buffer_rel[2:] = [0] * (len(self.mouse_buffer_rel) - 2)
         self.rel_x = 0
         self.rel_y = 0
         self._last_mouse_pos = None
@@ -1114,8 +963,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     def resize_window_func(self, center=True):
         if self.status["fullscreen"]:
             return
+        self.showNormal()
         if self.status["screen_height"] - self.video_config["resolution_Y"] < 100:
-            self.showNormal()
             self.resize(
                 int(
                     self.status["screen_height"]
@@ -1127,7 +976,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             )
             self.showMaximized()
         else:
-            self.showNormal()
             self.resize(
                 self.video_config["resolution_X"],
                 self.video_config["resolution_Y"] + 66,
@@ -1137,21 +985,21 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 cp = QGuiApplication.primaryScreen().availableGeometry().center()
                 qr.moveCenter(cp)
                 self.move(qr.topLeft())
-        if self.video_config["keep_aspect_ratio"]:
-            self.videoWidget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
-        else:
-            self.videoWidget.setAspectRatioMode(Qt.AspectRatioMode.IgnoreAspectRatio)
+        self._apply_aspect_ratio()
+
+    def _apply_aspect_ratio(self):
+        self.videoWidget.setAspectRatioMode(
+            Qt.AspectRatioMode.KeepAspectRatio
+            if self.video_config["keep_aspect_ratio"]
+            else Qt.AspectRatioMode.IgnoreAspectRatio
+        )
 
     def keep_ratio_func(self):
         self.video_config["keep_aspect_ratio"] = not self.video_config[
             "keep_aspect_ratio"
         ]
-        if self.video_config["keep_aspect_ratio"]:
-            self.videoWidget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
-            self.set_checked(self.actionKeep_ratio, True)
-        else:
-            self.videoWidget.setAspectRatioMode(Qt.AspectRatioMode.IgnoreAspectRatio)
-            self.set_checked(self.actionKeep_ratio, False)
+        self._apply_aspect_ratio()
+        self.set_checked(self.actionKeep_ratio, self.video_config["keep_aspect_ratio"])
         if not self.status["fullscreen"]:
             self.resize(self.width(), self.height() + 1)
         self.statusBar().showMessage(
@@ -1163,8 +1011,8 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     # 重置键盘鼠标
     def reset_keymouse(self, s):
         if s == 1:
-            kb_buffer[1:] = [0] * (len(kb_buffer) - 1)
-            self.hid_worker.submit(kb_buffer)
+            self.keyboard.reset()
+            self.hid_worker.submit(self.keyboard.report)
         elif s == 2:
             self.hid_worker.submit([4, 0])
             self.statusbar_icon2.setPixmap(load_pixmap("keyboard-off"))
@@ -1173,12 +1021,12 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.statusbar_icon3.setPixmap(load_pixmap("mouse-off"))
         elif s == 3:
             self._clear_mouse_state()
-            self.hid_worker.submit(mouse_buffer)
-            self.hid_worker.submit(mouse_buffer_rel)
+            self.hid_worker.submit(self.mouse_buffer)
+            self.hid_worker.submit(self.mouse_buffer_rel)
         elif s == 4:
             if hasattr(self, "_mouse_report_timer"):
                 self._clear_mouse_state()
-            kb_buffer[1:] = [0] * (len(kb_buffer) - 1)
+            self.keyboard.reset()
             self.device_connected = False
             self.hid_worker.reconnect()
 
@@ -1189,7 +1037,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.device_event_handle(event)
         if event in ("hid_error", "hid_init_error", "device_disconnect"):
             self._clear_mouse_state()
-            kb_buffer[1:] = [0] * (len(kb_buffer) - 1)
+            self.keyboard.reset()
             if self.clipboard_dialog is not None:
                 self.clipboard_dialog.stop_sending()
 
@@ -1227,12 +1075,11 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.statusbar_icon2.setPixmap(load_pixmap("keyboard-off"))
             self.device_connected = False
             self.check_device_timer.stop()
-        elif s == "hid_init_ok":
-            self.statusBar().showMessage(self.tr("Keyboard Mouse initialization done"))
-            self.statusbar_icon2.setPixmap(load_pixmap("keyboard"))
-            self.device_connected = True
-            self.check_device_timer.start(1000)
-        elif s == "hid_ok":
+        elif s in ("hid_init_ok", "hid_ok"):
+            if s == "hid_init_ok":
+                self.statusBar().showMessage(
+                    self.tr("Keyboard Mouse initialization done")
+                )
             self.statusbar_icon2.setPixmap(load_pixmap("keyboard"))
             self.device_connected = True
             self.check_device_timer.start(1000)
@@ -1260,9 +1107,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     def check_device_status(self):
         if self.device_connected:
             self.hid_worker.check_connection()
-        # if self.camera_opened:
-        #     if self.camera.availability() != QMultimedia.Available:
-        #         self.device_event_handle("video_disconnect")
 
     def system_hook_func(self):
         self.set_system_hook(not self.hook_state)
@@ -1273,6 +1117,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
         self.hook_state = enabled
         self.set_checked(self.actionSystem_hook, enabled)
         self.statusBar().showMessage(self.tr("System hook: ") + str_bool(enabled))
+        self._set_keyboard_hook_active(enabled)
+
+    def _set_keyboard_hook_active(self, enabled):
+        """Apply the hook without changing the user's preference on focus changes."""
         if enabled:
             self.pythoncom_timer.start(5)
             self.hook_manager.HookKeyboard()
@@ -1367,18 +1215,21 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.reset_keymouse(1)
 
     def mouseButton_to_int(self, s: Qt.MouseButton):
-        if s == Qt.MouseButton.LeftButton:
-            return 1
-        elif s == Qt.MouseButton.RightButton:
-            return 2
-        elif s == Qt.MouseButton.MiddleButton:
-            return 4
-        elif s == Qt.MouseButton.XButton1:
-            return 8
-        elif s == Qt.MouseButton.XButton2:
-            return 16
-        else:
-            return 0
+        return {
+            Qt.MouseButton.LeftButton: 1,
+            Qt.MouseButton.RightButton: 2,
+            Qt.MouseButton.MiddleButton: 4,
+            Qt.MouseButton.XButton1: 8,
+            Qt.MouseButton.XButton2: 16,
+        }.get(s, 0)
+
+    def _current_mouse_report(self):
+        """Return the active report buffer and its wheel-byte offset."""
+        return (
+            (self.mouse_buffer_rel, 5)
+            if self.status["relative_mouse"]
+            else (self.mouse_buffer, 7)
+        )
 
     # 鼠标按下事件
     _last_click_time = 0
@@ -1397,22 +1248,16 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 self.statusBar().showMessage(self.tr("Double click to capture mouse"))
         if not self.status["mouse_capture"]:
             return
-        if not self.status["relative_mouse"]:
-            buffer = mouse_buffer
-        else:
-            buffer = mouse_buffer_rel
+        buffer, _ = self._current_mouse_report()
         self._flush_motion()
-        buffer[2] = buffer[2] | self.mouseButton_to_int(event.button())
+        buffer[2] |= self.mouseButton_to_int(event.button())
         self._hid_signal.emit(buffer)
 
     # 鼠标松开事件
     def mouseReleaseEvent(self, event):
         if not self.status["mouse_capture"]:
             return
-        if not self.status["relative_mouse"]:
-            buffer = mouse_buffer
-        else:
-            buffer = mouse_buffer_rel
+        buffer, _ = self._current_mouse_report()
         self._flush_motion()
         buffer[2] &= ~self.mouseButton_to_int(event.button())
         self._hid_signal.emit(buffer)
@@ -1421,19 +1266,9 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
     def wheelEvent(self, event):
         if not self.status["mouse_capture"]:
             return
-        if not self.status["relative_mouse"]:
-            buffer = mouse_buffer
-            bit = 7
-        else:
-            buffer = mouse_buffer_rel
-            bit = 5
+        buffer, bit = self._current_mouse_report()
         self._flush_motion()
-        if event.angleDelta().y() == 120:
-            buffer[bit] = 0x01
-        elif event.angleDelta().y() == -120:
-            buffer[bit] = 0xFF
-        else:
-            buffer[bit] = 0
+        buffer[bit] = {120: 0x01, -120: 0xFF}.get(event.angleDelta().y(), 0)
         self._hid_signal.emit(buffer)
         buffer[bit] = 0
         if self.mouse_scroll_timer.isActive():
@@ -1442,12 +1277,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
 
     def mouse_scroll_stop(self):
         self.mouse_scroll_timer.stop()
-        if not self.status["relative_mouse"]:
-            buffer = mouse_buffer
-            bit = 7
-        else:
-            buffer = mouse_buffer_rel
-            bit = 5
+        buffer, bit = self._current_mouse_report()
         buffer[bit] = 0
         self._hid_signal.emit(buffer)
 
@@ -1515,14 +1345,12 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
                 y_res = self.disconnect_label.height()
                 width = self.disconnect_label.width()
                 height = self.disconnect_label.height()
-                # x_pos = self.disconnect_label.pos().x()
                 y_pos = self.disconnect_label.pos().y()
             else:
                 x_res = self.video_config["resolution_X"]
                 y_res = self.video_config["resolution_Y"]
                 width = self.videoWidget.width()
                 height = self.videoWidget.height()
-                # x_pos = self.videoWidget.pos().x()
                 y_pos = self.videoWidget.pos().y()
             x_diff = 0
             y_diff = 0
@@ -1541,10 +1369,10 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             y_hid = max(min(y_hid, 1), 0)
             x_hid = int(x_hid * 0x7FFF)
             y_hid = int(y_hid * 0x7FFF)
-            mouse_buffer[3] = x_hid & 0xFF
-            mouse_buffer[4] = x_hid >> 8
-            mouse_buffer[5] = y_hid & 0xFF
-            mouse_buffer[6] = y_hid >> 8
+            self.mouse_buffer[3] = x_hid & 0xFF
+            self.mouse_buffer[4] = x_hid >> 8
+            self.mouse_buffer[5] = y_hid & 0xFF
+            self.mouse_buffer[6] = y_hid >> 8
             self._new_mouse_report = 1
         else:
             middle_pos = self.mapToGlobal(QPoint(self.width() // 2, self.height() // 2))
@@ -1587,9 +1415,6 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self._last_mouse_pos = None
         super().leaveEvent(event)
 
-    def mouse_report_timeout(self):
-        self._schedule_motion()
-
     def _flush_motion(self):
         self._mouse_report_timer.stop()
         if not self._new_mouse_report:
@@ -1598,106 +1423,32 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self._clear_mouse_state()
             return
         if self._new_mouse_report == 1:
-            report = mouse_buffer.copy()
+            report = self.mouse_buffer.copy()
             report[7] = 0  # Wheel events are sent separately, never replayed by motion.
             self.hid_worker.submit(report, motion=True)
-            self._new_mouse_report = 0
         else:
             # Preserve the entire accumulated delta. The worker splits it into USB packets.
             dx, dy = round(self.rel_x), round(self.rel_y)
             self.rel_x -= dx
             self.rel_y -= dy
             if dx or dy:
-                report = mouse_buffer_rel.copy()
+                report = self.mouse_buffer_rel.copy()
                 report[3:6] = [0, 0, 0]
                 self.hid_worker.submit(report, motion=True, delta=(dx, dy))
-            self._new_mouse_report = 0
+        self._new_mouse_report = 0
         self._last_motion_sent = time.perf_counter()
 
-    scan_to_b2: ClassVar[dict[int, int]] = {
-        0x001D: 1,  # Left Control
-        0x002A: 2,  # Left Shift
-        0x0038: 4,  # Left Alt
-        0x015B: 8,  # Left GUI
-        0x011D: 16,  # Right Control
-        0x0036: 32,  # Right Shift
-        0x0138: 64,  # Right Alt
-        0x015C: 128,  # Right GUI
-    }
-
-    hid_to_b2: ClassVar[dict[int, int]] = {
-        0xE0: 1,  # Left Control
-        0xE1: 2,  # Left Shift
-        0xE2: 4,  # Left Alt
-        0xE3: 8,  # Left GUI
-        0xE4: 16,  # Right Control
-        0xE5: 32,  # Right Shift
-        0xE6: 64,  # Right Alt
-        0xE7: 128,  # Right GUI
-    }
-
     def update_kb(self, scancode: int, state: bool):
-        if state:
-            if scancode in self.scan_to_b2:
-                kb_buffer[2] |= self.scan_to_b2[scancode]
-            else:
-                scancode2hid = self.keyboard_scancode2hid.get(scancode, 0)
-                if scancode2hid == 0:
-                    if scancode != 256:
-                        logger.warning(f"scancode2hid not found: {scancode}")
-                    return
-                for i in range(4, 10):
-                    if kb_buffer[i] == scancode2hid:
-                        return
-                    if kb_buffer[i] == 0:
-                        kb_buffer[i] = scancode2hid
-                        break
-                else:
-                    logger.warning("Buffer overflow")
-        else:
-            if scancode in self.scan_to_b2:
-                kb_buffer[2] &= ~self.scan_to_b2[scancode]
-            else:
-                scancode2hid = self.keyboard_scancode2hid.get(scancode, 0)
-                if scancode2hid == 0:
-                    if scancode != 256:
-                        logger.warning(f"scancode2hid not found: {scancode}")
-                    return
-                for i in range(4, 10):
-                    if kb_buffer[i] == scancode2hid:
-                        kb_buffer[i] = 0
-                        break
-                else:
-                    logger.warning("Key not found in buffer")
-        if not self.device_connected:
-            return 0
-        self._hid_signal.emit(kb_buffer)
+        if not self.keyboard.update_scancode(scancode, state):
+            return
+        if self.device_connected:
+            self._hid_signal.emit(self.keyboard.report)
         return 0
 
     def update_kb_hid(self, hid: int, state: bool):
-        if state:
-            if hid in self.hid_to_b2:
-                kb_buffer[2] |= self.hid_to_b2[hid]
-            else:
-                for i in range(4, 10):
-                    if kb_buffer[i] == hid:
-                        return
-                    if kb_buffer[i] == 0:
-                        kb_buffer[i] = hid
-                        break
-                else:
-                    logger.warning("Buffer overflow")
-        else:
-            if hid in self.hid_to_b2:
-                kb_buffer[2] &= ~self.hid_to_b2[hid]
-            else:
-                for i in range(4, 10):
-                    if kb_buffer[i] == hid:
-                        kb_buffer[i] = 0
-                        break
-                else:
-                    logger.warning("Key not found in buffer")
-        self._hid_signal.emit(kb_buffer)
+        if not self.keyboard.update_hid(hid, state):
+            return
+        self._hid_signal.emit(self.keyboard.report)
         return 0
 
     # 键盘按下事件
@@ -1796,9 +1547,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self._restore_track = False
             self.status["mouse_capture"] = True
         if self.hook_state:
-            self.pythoncom_timer.start(5)
-            self.hook_manager.HookKeyboard()
-            self.statusbar_btn5.setPixmap(load_pixmap("hook"))
+            self._set_keyboard_hook_active(True)
         super().focusInEvent(event)
 
     def focusOutEvent(self, event):
@@ -1806,9 +1555,7 @@ class MyMainWindow(QMainWindow, main_ui.Ui_MainWindow):
             self.status["mouse_capture"] = False
             self._restore_track = True
         if self.hook_state:
-            self.hook_manager.UnhookKeyboard()
-            self.pythoncom_timer.stop()
-            self.statusbar_btn5.setPixmap(load_pixmap("hook-off"))
+            self._set_keyboard_hook_active(False)
         super().focusOutEvent(event)
 
 

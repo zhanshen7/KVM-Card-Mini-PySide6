@@ -1,5 +1,8 @@
 """Send text through the KVM's standard USB keyboard interface."""
 
+from string import ascii_lowercase, ascii_uppercase
+
+from keyboard_report import keyboard_report
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QDialog,
@@ -10,46 +13,30 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+_PUNCTUATION_CODES = (45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56)
+_US_KEYSTROKES = {
+    char: (modifier, code)
+    for chars, modifier, codes in (
+        (ascii_lowercase, 0, range(4, 30)),
+        (ascii_uppercase, 2, range(4, 30)),  # Left Shift
+        ("1234567890", 0, range(30, 40)),
+        ("!@#$%^&*()", 2, range(30, 40)),
+        ("-=[]\\;'`,./", 0, _PUNCTUATION_CODES),
+        ('_+{}|:"~<>?', 2, _PUNCTUATION_CODES),
+        ("\n\t ", 0, (40, 43, 44)),
+    )
+    for char, code in zip(chars, codes)
+}
+
 
 def text_to_keystrokes(text):
     """Validate the whole text before sending, using the US keyboard layout."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    punctuation = {
-        char: (0, code)
-        for char, code in zip(
-            "-=[]\\;'`,./", (45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56)
-        )
-    }
-    punctuation.update(
-        {
-            char: (2, code)
-            for char, code in zip(
-                '_+{}|:"~<>?', (45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56)
-            )
-        }
-    )
-    strokes = []
-    for char in text:
-        if "a" <= char <= "z":
-            stroke = (0, ord(char) - ord("a") + 4)
-        elif "A" <= char <= "Z":
-            stroke = (2, ord(char) - ord("A") + 4)
-        elif char in "1234567890":
-            stroke = (0, "1234567890".index(char) + 30)
-        elif char in "!@#$%^&*()":
-            stroke = (2, "!@#$%^&*()".index(char) + 30)
-        elif char in "\n\t ":
-            stroke = (0, {"\n": 40, "\t": 43, " ": 44}[char])
-        elif char in punctuation:
-            stroke = punctuation[char]
-        else:
-            raise ValueError(f"{char!r} (U+{ord(char):04X})")
-        strokes.append(stroke)
-    return strokes
-
-
-def keyboard_report(modifier=0, key=0):
-    return [1, 0, modifier, 0, key, 0, 0, 0, 0, 0, 0]
+    try:
+        return [_US_KEYSTROKES[char] for char in text]
+    except KeyError as error:
+        char = error.args[0]
+        raise ValueError(f"{char!r} (U+{ord(char):04X})") from None
 
 
 class ClipboardDialog(QDialog):

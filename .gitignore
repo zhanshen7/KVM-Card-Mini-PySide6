@@ -61,3 +61,6 @@ compiler.bat
 Client/compiler.bat
 webclient
 config.*
+
+# Python Virtual Environments
+.venv/
